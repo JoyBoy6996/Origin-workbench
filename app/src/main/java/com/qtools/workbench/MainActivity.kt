@@ -150,6 +150,26 @@ private fun WorkbenchScreen(
         runCatching { d.boostSession(pkgs) }
     }
 
+    fun windowInSlot(slot: StageSlot): MiniWindowState? =
+        windows.firstOrNull { it.slot == slot }
+
+    // Poll the MAIN VirtualDisplay's orientation so landscape apps automatically
+    // rotate MAIN (preserving exact screen aspect ratio) and move side apps to TOP.
+    val mainWindow = windowInSlot(StageSlot.MAIN)
+    LaunchedEffect(status, mainWindow?.id, mainWindow?.displayId) {
+        while (status == ShizukuStatus.READY && mainWindow != null) {
+            val id = mainWindow.displayId
+            if (id >= 0) {
+                val land = runCatching { shizukuClient.daemon?.isDisplayLandscape(id) ?: false }
+                    .getOrDefault(false)
+                if (mainWindow.isLandscape != land) {
+                    mainWindow.isLandscape = land
+                }
+            }
+            kotlinx.coroutines.delay(450)
+        }
+    }
+
     LaunchedEffect(status) {
         if (status == ShizukuStatus.READY) {
             runBoost()
@@ -165,8 +185,17 @@ private fun WorkbenchScreen(
         }
     }
 
-    fun windowInSlot(slot: StageSlot): MiniWindowState? =
-        windows.firstOrNull { it.slot == slot }
+    fun compactSideSlots() {
+        val sideWins = StageSlot.SIDE_SLOTS.mapNotNull { slot -> windowInSlot(slot) }
+        sideWins.forEachIndexed { idx, win ->
+            win.slot = StageSlot.SIDE_SLOTS[idx]
+        }
+    }
+
+    fun removeWindow(win: MiniWindowState) {
+        windows.remove(win)
+        compactSideSlots()
+    }
 
     fun swapToMain(clicked: MiniWindowState) {
         if (clicked.slot == StageSlot.MAIN) return
@@ -203,8 +232,8 @@ private fun WorkbenchScreen(
                 packageName = app.packageName,
                 componentName = app.componentName,
                 initialSlot = slot,
-                displayWidth = displayWidth,
-                displayHeight = displayHeight,
+                baseDisplayWidth = displayWidth,
+                baseDisplayHeight = displayHeight,
                 displayDpi = displayDpi
             )
         )
@@ -331,20 +360,41 @@ private fun WorkbenchScreen(
             ) {
                 val areaW = with(density) { maxWidth.toPx() }
                 val areaH = with(density) { maxHeight.toPx() }
-                val gapPx = with(density) { 14.dp.toPx() }
+                val gapPx = with(density) { 10.dp.toPx() }
                 val edgePadPx = with(density) { 10.dp.toPx() }
 
+                val isMainLandscape = mainWindow?.isLandscape == true
+                // Auto-move side apps to TOP when Main app enters landscape; restore user choice otherwise.
+                val effectiveRailPosition = if (isMainLandscape) RailPosition.TOP else railPosition
+                val mainAspect = if (isMainLandscape) (1f / phoneAspect) else phoneAspect
+
+                val visibleSideCount = StageSlot.SIDE_SLOTS.count { windowInSlot(it) != null }
+                // Progressive '+' reveal:
+                // - Start (no MAIN app): 0 side slots shown, only MAIN '+'
+                // - MAIN open: show filled side apps + 1 '+' slot (up to 4 total side slots)
+                val nextSideAddSlot = if (mainWindow != null && visibleSideCount < StageSlot.SIDE_SLOTS.size) {
+                    StageSlot.SIDE_SLOTS[visibleSideCount]
+                } else {
+                    null
+                }
+                val activeSideSlotCount = (visibleSideCount + if (nextSideAddSlot != null) 1 else 0)
+                    .coerceAtLeast(1)
+
                 val slotRects = computeSlotRects(
-                    railPosition = railPosition,
+                    railPosition = effectiveRailPosition,
                     areaW = areaW,
                     areaH = areaH,
                     phoneAspect = phoneAspect,
+                    mainAspect = mainAspect,
+                    sideCount = activeSideSlotCount,
                     gapPx = gapPx,
                     edgePadPx = edgePadPx
                 )
                 val mainRect = slotRects.getValue(StageSlot.MAIN)
 
-                val vdW = (mainRect.width.roundToInt() and 1.inv()).coerceIn(540, 720)
+                // Portrait base dimensions for new VirtualDisplays (swapped automatically when isLandscape=true)
+                val baseRefW = if (isMainLandscape) mainRect.height else mainRect.width
+                val vdW = (baseRefW.roundToInt() and 1.inv()).coerceIn(540, 720)
                 val vdH = ((vdW / phoneAspect).roundToInt() and 1.inv()).coerceIn(640, 1800)
                 val vdDpi = (vdW * 160f / phoneSwDp).roundToInt().coerceIn(200, 400)
                 targetDisplayW = vdW
@@ -363,16 +413,23 @@ private fun WorkbenchScreen(
                     }
                 }
 
-                StageSlot.entries.forEach { slot ->
-                    if (windowInSlot(slot) == null) {
-                        EmptyStageSlotCard(
-                            rect = slotRects.getValue(slot),
-                            isMain = slot == StageSlot.MAIN,
-                            railPosition = railPosition,
-                            enabled = status == ShizukuStatus.READY,
-                            onClick = { pickerTargetSlot = slot }
-                        )
-                    }
+                // Show MAIN '+' only if MAIN is empty; show ONLY 1 side '+' if MAIN is open & < 4 side apps.
+                if (mainWindow == null) {
+                    EmptyStageSlotCard(
+                        rect = mainRect,
+                        isMain = true,
+                        railPosition = effectiveRailPosition,
+                        enabled = status == ShizukuStatus.READY,
+                        onClick = { pickerTargetSlot = StageSlot.MAIN }
+                    )
+                } else if (nextSideAddSlot != null) {
+                    EmptyStageSlotCard(
+                        rect = slotRects.getValue(nextSideAddSlot),
+                        isMain = false,
+                        railPosition = effectiveRailPosition,
+                        enabled = status == ShizukuStatus.READY,
+                        onClick = { pickerTargetSlot = nextSideAddSlot }
+                    )
                 }
 
                 windows.forEach { win ->
@@ -380,11 +437,11 @@ private fun WorkbenchScreen(
                         StageWindowCard(
                             window = win,
                             targetRect = slotRects.getValue(win.slot),
-                            railPosition = railPosition,
+                            railPosition = effectiveRailPosition,
                             imeShiftYProvider = imeShiftYProvider,
                             daemon = shizukuClient.daemon,
                             onSwapToMain = { swapToMain(win) },
-                            onRemove = { windows.remove(win) },
+                            onRemove = { removeWindow(win) },
                             onReplace = { pickerTargetSlot = win.slot }
                         )
                     }
@@ -400,7 +457,7 @@ private fun WorkbenchScreen(
                         .padding(bottom = 12.dp)
                         .zIndex(20f)
                 ) {
-                    val dirWord = when (railPosition) {
+                    val dirWord = when (effectiveRailPosition) {
                         RailPosition.LEFT -> "left"
                         RailPosition.RIGHT -> "right"
                         RailPosition.TOP -> "up"
@@ -562,8 +619,10 @@ private fun AppPickerDialog(
                 Text(
                     text = when (targetSlot) {
                         StageSlot.MAIN -> "Open in Main Window"
-                        StageSlot.SIDE_TOP -> "Add to Slot 1"
-                        StageSlot.SIDE_BOTTOM -> "Add to Slot 2"
+                        StageSlot.SIDE_1 -> "Add to Side Slot 1"
+                        StageSlot.SIDE_2 -> "Add to Side Slot 2"
+                        StageSlot.SIDE_3 -> "Add to Side Slot 3"
+                        StageSlot.SIDE_4 -> "Add to Side Slot 4"
                     },
                     style = MaterialTheme.typography.titleMedium
                 )
@@ -727,28 +786,31 @@ private fun AppIconView(app: AppEntry, sizeDp: Int) {
 }
 
 /**
- * Computes aspect-locked rects for MAIN + 2 inactive slots for all 4 rail positions.
+ * Computes aspect-locked rects for MAIN + up to 4 inactive side slots for all 4 rail positions.
  */
 private fun computeSlotRects(
     railPosition: RailPosition,
     areaW: Float,
     areaH: Float,
     phoneAspect: Float,
+    mainAspect: Float,
+    sideCount: Int,
     gapPx: Float,
     edgePadPx: Float
 ): Map<StageSlot, SlotRect> {
+    val count = sideCount.coerceIn(1, StageSlot.SIDE_SLOTS.size)
     return when (railPosition) {
         RailPosition.LEFT, RailPosition.RIGHT -> {
-            val maxMainW = areaW * 0.73f
+            val maxMainW = areaW * 0.74f
             val maxMainH = areaH * 0.88f
             val mainW: Float
             val mainH: Float
-            if (maxMainW / phoneAspect <= maxMainH) {
+            if (maxMainW / mainAspect <= maxMainH) {
                 mainW = maxMainW
-                mainH = maxMainW / phoneAspect
+                mainH = maxMainW / mainAspect
             } else {
                 mainH = maxMainH
-                mainW = maxMainH * phoneAspect
+                mainW = maxMainH * mainAspect
             }
             val mainY = (areaH - mainH) / 2f
             val mainX = if (railPosition == RailPosition.LEFT) {
@@ -757,8 +819,8 @@ private fun computeSlotRects(
                 edgePadPx
             }
 
-            val availSideW = (areaW - mainW - edgePadPx * 2f - gapPx).coerceAtLeast(150f)
-            val maxSideH = ((areaH * 0.76f) - gapPx) / 2f
+            val availSideW = (areaW - mainW - edgePadPx * 2f - gapPx).coerceAtLeast(120f)
+            val maxSideH = ((areaH * 0.88f) - gapPx * (count - 1)) / count
             val sideW: Float
             val sideH: Float
             if (availSideW / phoneAspect <= maxSideH) {
@@ -773,20 +835,39 @@ private fun computeSlotRects(
             } else {
                 areaW - sideW - edgePadPx
             }
-            val railTopY = (areaH - (sideH * 2f + gapPx)) / 2f
+            val railTotalH = sideH * count + gapPx * (count - 1)
+            val railTopY = (areaH - railTotalH) / 2f
 
-            mapOf(
-                StageSlot.MAIN to SlotRect(mainX, mainY, mainW, mainH),
-                StageSlot.SIDE_TOP to SlotRect(sideX, railTopY, sideW, sideH),
-                StageSlot.SIDE_BOTTOM to SlotRect(sideX, railTopY + sideH + gapPx, sideW, sideH)
-            )
+            buildMap {
+                put(StageSlot.MAIN, SlotRect(mainX, mainY, mainW, mainH))
+                StageSlot.SIDE_SLOTS.forEachIndexed { idx, slot ->
+                    val clampedIdx = idx.coerceAtMost(count - 1)
+                    put(
+                        slot,
+                        SlotRect(
+                            x = sideX,
+                            y = railTopY + clampedIdx * (sideH + gapPx),
+                            width = sideW,
+                            height = sideH
+                        )
+                    )
+                }
+            }
         }
 
         RailPosition.TOP, RailPosition.BOTTOM -> {
-            val railH = (areaH * 0.19f).coerceAtLeast(170f)
-            val sideH = railH
-            val sideW = sideH * phoneAspect
-            val sidePairW = sideW * 2f + gapPx
+            val availSideW = (areaW - edgePadPx * 2f - gapPx * (count - 1)) / count
+            val maxRailH = (areaH * 0.24f).coerceAtLeast(140f)
+            val sideW: Float
+            val sideH: Float
+            if (availSideW / phoneAspect <= maxRailH) {
+                sideW = availSideW
+                sideH = availSideW / phoneAspect
+            } else {
+                sideH = maxRailH
+                sideW = maxRailH * phoneAspect
+            }
+            val sidePairW = sideW * count + gapPx * (count - 1)
             val sideStartX = (areaW - sidePairW) / 2f
             val sideY = if (railPosition == RailPosition.TOP) {
                 edgePadPx
@@ -794,16 +875,16 @@ private fun computeSlotRects(
                 areaH - sideH - edgePadPx
             }
 
-            val maxMainH = (areaH - railH - edgePadPx * 2f - gapPx).coerceAtLeast(360f)
-            val maxMainW = areaW * 0.90f
+            val maxMainH = (areaH - sideH - edgePadPx * 2f - gapPx).coerceAtLeast(240f)
+            val maxMainW = areaW - edgePadPx * 2f
             val mainW: Float
             val mainH: Float
-            if (maxMainW / phoneAspect <= maxMainH) {
+            if (maxMainW / mainAspect <= maxMainH) {
                 mainW = maxMainW
-                mainH = maxMainW / phoneAspect
+                mainH = maxMainW / mainAspect
             } else {
                 mainH = maxMainH
-                mainW = maxMainH * phoneAspect
+                mainW = maxMainH * mainAspect
             }
             val mainX = (areaW - mainW) / 2f
             val mainY = if (railPosition == RailPosition.TOP) {
@@ -812,11 +893,21 @@ private fun computeSlotRects(
                 edgePadPx + ((maxMainH - mainH) / 2f)
             }
 
-            mapOf(
-                StageSlot.MAIN to SlotRect(mainX, mainY, mainW, mainH),
-                StageSlot.SIDE_TOP to SlotRect(sideStartX, sideY, sideW, sideH),
-                StageSlot.SIDE_BOTTOM to SlotRect(sideStartX + sideW + gapPx, sideY, sideW, sideH)
-            )
+            buildMap {
+                put(StageSlot.MAIN, SlotRect(mainX, mainY, mainW, mainH))
+                StageSlot.SIDE_SLOTS.forEachIndexed { idx, slot ->
+                    val clampedIdx = idx.coerceAtMost(count - 1)
+                    put(
+                        slot,
+                        SlotRect(
+                            x = sideStartX + clampedIdx * (sideW + gapPx),
+                            y = sideY,
+                            width = sideW,
+                            height = sideH
+                        )
+                    )
+                }
+            }
         }
     }
 }

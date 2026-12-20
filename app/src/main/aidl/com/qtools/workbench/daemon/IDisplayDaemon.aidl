@@ -38,6 +38,9 @@ interface IDisplayDaemon {
     /** Marks active packages as 'active' standby bucket and trims cached background processes. */
     void boostSession(in String[] packages);
 
+    /** Returns true if the app on [displayId] is currently in landscape orientation. */
+    boolean isDisplayLandscape(int displayId);
+
     /** Returns a human-readable ROM/flag diagnostic summary. */
     String getDiagnostics();
 

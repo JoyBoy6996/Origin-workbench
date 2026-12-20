@@ -15,7 +15,7 @@ data class AppEntry(
 )
 
 /**
- * Where the 2 inactive preview cards are docked relative to the main interactive window.
+ * Where the inactive preview cards are docked relative to the main interactive window.
  */
 enum class RailPosition(val label: String) {
     LEFT("Left"),
@@ -25,21 +25,28 @@ enum class RailPosition(val label: String) {
 }
 
 /**
- * The 3 fixed slots of the Stage Workbench interface:
- * - [MAIN]: large interactive window
- * - [SIDE_TOP]: first inactive angled preview card
- * - [SIDE_BOTTOM]: second inactive angled preview card
+ * 5 slots: 1 interactive MAIN window + up to 4 inactive SIDE preview cards.
  */
 enum class StageSlot {
     MAIN,
-    SIDE_TOP,
-    SIDE_BOTTOM;
+    SIDE_1,
+    SIDE_2,
+    SIDE_3,
+    SIDE_4;
 
     val isSide: Boolean get() = this != MAIN
+
+    companion object {
+        val SIDE_SLOTS = listOf(SIDE_1, SIDE_2, SIDE_3, SIDE_4)
+    }
 }
 
 /**
  * Live state for one app hosted inside a Shizuku VirtualDisplay.
+ *
+ * [baseDisplayWidth] and [baseDisplayHeight] store the portrait dimensions; when [isLandscape]
+ * becomes true, the VirtualDisplay swaps to [baseDisplayHeight] x [baseDisplayWidth] to preserve
+ * the exact same screen aspect ratio.
  */
 @Stable
 class MiniWindowState(
@@ -48,11 +55,18 @@ class MiniWindowState(
     val packageName: String,
     val componentName: String,
     initialSlot: StageSlot,
-    val displayWidth: Int = 720,
-    val displayHeight: Int = 1280,
+    val baseDisplayWidth: Int = 720,
+    val baseDisplayHeight: Int = 1280,
     val displayDpi: Int = 240
 ) {
     var slot by mutableStateOf(initialSlot)
     var displayId by mutableIntStateOf(-1)
     var launched by mutableStateOf(false)
+    var isLandscape by mutableStateOf(false)
+
+    val activeDisplayWidth: Int
+        get() = if (isLandscape) baseDisplayHeight else baseDisplayWidth
+
+    val activeDisplayHeight: Int
+        get() = if (isLandscape) baseDisplayWidth else baseDisplayHeight
 }

@@ -27,6 +27,7 @@ import kotlin.system.exitProcess
 class DisplayDaemonService : IDisplayDaemon.Stub() {
 
     private val displays = ConcurrentHashMap<Int, VirtualDisplay>()
+    private val displaySizes = ConcurrentHashMap<Int, Pair<Int, Int>>()
     private val boostExecutor = Executors.newSingleThreadExecutor()
 
     @Volatile
@@ -78,6 +79,7 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
 
         val id = vd.display.displayId
         displays[id] = vd
+        displaySizes[id] = safeW to safeH
         applyFallbackImePolicy(id)
         Log.i(TAG, "Created VirtualDisplay id=$id (${safeW}x${safeH}@${safeDpi}) tier=$activeFlagTierName rom=${RomCompat.romFamily}")
         return id
@@ -124,15 +126,24 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
 
     override fun resizeVirtualDisplay(displayId: Int, width: Int, height: Int, densityDpi: Int) {
         val vd = displays[displayId] ?: return
+        val safeW = width.coerceIn(320, 4096)
+        val safeH = height.coerceIn(320, 4096)
+        val safeDpi = densityDpi.coerceIn(120, 640)
         runCatching {
-            vd.resize(
-                width.coerceIn(320, 4096),
-                height.coerceIn(320, 4096),
-                densityDpi.coerceIn(120, 640)
-            )
+            vd.resize(safeW, safeH, safeDpi)
+            displaySizes[displayId] = safeW to safeH
         }.onFailure {
             Log.e(TAG, "resizeVirtualDisplay failed for id=$displayId", it)
         }
+    }
+
+    override fun isDisplayLandscape(displayId: Int): Boolean {
+        val vd = displays[displayId] ?: return false
+        val (w, h) = displaySizes[displayId] ?: return false
+        val bufferIsLandscape = w > h
+        val rot = runCatching { vd.display.rotation }.getOrDefault(Surface.ROTATION_0)
+        val rotated90 = (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270)
+        return bufferIsLandscape xor rotated90
     }
 
     override fun setVirtualDisplaySurface(displayId: Int, surface: Surface?) {
@@ -145,6 +156,7 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
     }
 
     override fun releaseVirtualDisplay(displayId: Int) {
+        displaySizes.remove(displayId)
         displays.remove(displayId)?.let { vd ->
             runCatching { vd.release() }
             Log.i(TAG, "Released VirtualDisplay id=$displayId")

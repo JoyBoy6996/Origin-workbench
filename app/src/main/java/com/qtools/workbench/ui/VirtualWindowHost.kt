@@ -47,6 +47,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -106,6 +107,7 @@ fun StageWindowCard(
     val density = LocalDensity.current
     val isMain = window.slot == StageSlot.MAIN
     val surfaceHolder = remember(window.id) { arrayOfNulls<Surface>(1) }
+    val surfaceTextureHolder = remember(window.id) { arrayOfNulls<SurfaceTexture>(1) }
     var showMainActions by remember(window.id) { mutableStateOf(false) }
     var swipeOffsetX by remember(window.id) { mutableFloatStateOf(0f) }
     var swipeOffsetY by remember(window.id) { mutableFloatStateOf(0f) }
@@ -154,6 +156,18 @@ fun StageWindowCard(
         }.getOrNull()
     }
 
+    // Resize VirtualDisplay & SurfaceTexture buffer only when orientation flips (portrait <-> landscape).
+    LaunchedEffect(window.isLandscape, window.displayId, daemon) {
+        val id = window.displayId
+        val d = daemon ?: return@LaunchedEffect
+        if (id >= 0) {
+            val w = window.activeDisplayWidth
+            val h = window.activeDisplayHeight
+            surfaceTextureHolder[0]?.setDefaultBufferSize(w, h)
+            runCatching { d.resizeVirtualDisplay(id, w, h, window.displayDpi) }
+        }
+    }
+
     DisposableEffect(window.id, daemon) {
         onDispose {
             inputExecutor.shutdownNow()
@@ -161,6 +175,7 @@ fun StageWindowCard(
                 runCatching { daemon?.releaseVirtualDisplay(window.displayId) }
                 window.displayId = -1
             }
+            surfaceTextureHolder[0] = null
             surfaceHolder[0]?.release()
             surfaceHolder[0] = null
         }
@@ -211,7 +226,10 @@ fun StageWindowCard(
                             width: Int,
                             height: Int
                         ) {
-                            st.setDefaultBufferSize(window.displayWidth, window.displayHeight)
+                            surfaceTextureHolder[0] = st
+                            val w = window.activeDisplayWidth
+                            val h = window.activeDisplayHeight
+                            st.setDefaultBufferSize(w, h)
                             val surface = Surface(st)
                             surfaceHolder[0] = surface
                             val d = daemon ?: return
@@ -219,8 +237,8 @@ fun StageWindowCard(
                                 val id = runCatching {
                                     d.createVirtualDisplay(
                                         "Workbench-${window.label}",
-                                        window.displayWidth,
-                                        window.displayHeight,
+                                        w,
+                                        h,
                                         window.displayDpi,
                                         surface
                                     )
@@ -240,10 +258,11 @@ fun StageWindowCard(
                             width: Int,
                             height: Int
                         ) {
-                            st.setDefaultBufferSize(window.displayWidth, window.displayHeight)
+                            st.setDefaultBufferSize(window.activeDisplayWidth, window.activeDisplayHeight)
                         }
 
                         override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                            surfaceTextureHolder[0] = null
                             if (window.displayId >= 0) {
                                 runCatching { daemon?.setVirtualDisplaySurface(window.displayId, null) }
                             }
@@ -274,8 +293,8 @@ fun StageWindowCard(
                                 v.parent?.requestDisallowInterceptTouchEvent(false)
                             }
                         }
-                        val scaleX = window.displayWidth.toFloat() / v.width.toFloat()
-                        val scaleY = window.displayHeight.toFloat() / v.height.toFloat()
+                        val scaleX = window.activeDisplayWidth.toFloat() / v.width.toFloat()
+                        val scaleY = window.activeDisplayHeight.toFloat() / v.height.toFloat()
                         val mapped = MotionEvent.obtain(event)
                         touchMatrix.setScale(scaleX, scaleY)
                         mapped.transform(touchMatrix)
