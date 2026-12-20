@@ -5,11 +5,11 @@ plugins {
 }
 
 android {
-    namespace = "com.example.ministage"
+    namespace = "com.qtools.workbench"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.example.ministage"
+        applicationId = "com.qtools.workbench"
         minSdk = 29
         targetSdk = 35
         versionCode = 1

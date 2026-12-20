@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "MiniStage"
+rootProject.name = "Workbench"
 include(":app")

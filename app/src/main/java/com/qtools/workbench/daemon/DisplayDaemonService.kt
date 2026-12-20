@@ -1,11 +1,10 @@
-package com.example.ministage.daemon
+package com.qtools.workbench.daemon
 
 import android.annotation.SuppressLint
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.os.Process
-import android.os.SystemClock
 import android.util.Log
 import android.view.InputDevice
 import android.view.InputEvent
@@ -20,9 +19,8 @@ import kotlin.system.exitProcess
 /**
  * Runs inside Shizuku's UID 2000 (shell) process via Shizuku.bindUserService().
  *
- * Key architecture choice (borrowed from OpalDesk):
- *   Each mini-window runs FULLSCREEN inside its own VirtualDisplay. That completely bypasses
- *   OEM freeform / RAM-gated multitasking restrictions (like OriginOS's 12 GB Workbench gate).
+ * Each mini-window runs FULLSCREEN inside its own VirtualDisplay, bypassing OEM
+ * freeform and RAM-gated multitasking restrictions.
  */
 class DisplayDaemonService : IDisplayDaemon.Stub() {
 
@@ -32,9 +30,7 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
     private val displayManager: DisplayManager? by lazy {
         val sysCtx = getSystemContext() ?: return@lazy null
         // DisplayDaemonService runs as UID 2000 (com.android.shell).
-        // Android enforces that createVirtualDisplay's packageName matches the calling UID,
-        // so we must obtain DisplayManager from the "com.android.shell" package context
-        // instead of the system context ("android").
+        // Android enforces that createVirtualDisplay's packageName matches the calling UID.
         val shellCtx = runCatching {
             sysCtx.createPackageContext(SHELL_PACKAGE, Context.CONTEXT_IGNORE_SECURITY)
         }.onFailure {
@@ -58,9 +54,6 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
         val safeH = height.coerceIn(320, 4096)
         val safeDpi = densityDpi.coerceIn(120, 640)
 
-        // Flags mirror Android virtual display setups that support launching independent tasks.
-        // PUBLIC (1<<0) | OWN_CONTENT_ONLY (1<<3) | SUPPORTS_TOUCH (1<<6) | ROTATES_WITH_CONTENT (1<<7)
-        // | DESTROY_CONTENT_ON_REMOVAL (1<<8) | TRUSTED (1<<10) | OWN_DISPLAY_GROUP (1<<11)
         val trustedFlags =
             DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
@@ -136,7 +129,7 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
             val process = ProcessBuilder(
                 "am", "start",
                 "--display", displayId.toString(),
-                "--windowingMode", "1", // Fullscreen INSIDE the virtual display
+                "--windowingMode", "1",
                 "--activity-reorder-to-front",
                 "-n", componentName
             ).redirectErrorStream(true).start()
@@ -156,8 +149,6 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
                 copy.source = InputDevice.SOURCE_TOUCHSCREEN
             }
             setDisplayId(copy, displayId)
-            // Always use ASYNC (0) so heavy renderers like Chrome never block the input queue
-            // on ACTION_DOWN while high-rate ACTION_MOVE events are arriving.
             injectInputEvent(copy, INJECT_INPUT_EVENT_MODE_ASYNC)
         } catch (t: Throwable) {
             if (event.actionMasked != MotionEvent.ACTION_MOVE) {
@@ -185,7 +176,6 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
         if (boostExecutor.isShutdown) return
         boostExecutor.execute {
             runCatching {
-                // Evict only cached/empty background processes to free RAM on 8 GB devices.
                 ProcessBuilder("am", "kill-all").start().waitFor()
                 for (pkg in pkgs) {
                     ProcessBuilder("am", "set-standby-bucket", pkg, "active").start().waitFor()
@@ -204,8 +194,6 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
         displays.clear()
         exitProcess(0)
     }
-
-    // --- Hidden-API reflection helpers (isolated here like OpalDesk's platform/ layer) ---
 
     @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
     private fun getSystemContext(): Context? = runCatching {
@@ -229,7 +217,6 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
 
     private val inputManagerInstanceAndMethod: Pair<Any, Method>? by lazy {
         runCatching {
-            // Android 14+ moved injectInputEvent to InputManagerGlobal; fall back to InputManager.
             val clazz = runCatching {
                 Class.forName("android.hardware.input.InputManagerGlobal")
             }.getOrElse {
@@ -253,18 +240,15 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
     }
 
     companion object {
-        private const val TAG = "MiniStageDaemon"
+        private const val TAG = "WorkbenchDaemon"
         private const val SHELL_PACKAGE = "com.android.shell"
 
-        // Hidden DisplayManager VirtualDisplay flags
         private const val FLAG_SUPPORTS_TOUCH = 1 shl 6
         private const val FLAG_ROTATES_WITH_CONTENT = 1 shl 7
         private const val FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
         private const val FLAG_TRUSTED = 1 shl 10
         private const val FLAG_OWN_DISPLAY_GROUP = 1 shl 11
 
-        // InputManager injection modes
         private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
-        private const val INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT = 1
     }
 }

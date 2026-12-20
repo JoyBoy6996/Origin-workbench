@@ -1,16 +1,14 @@
-package com.example.ministage
+package com.qtools.workbench
 
-import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -25,23 +23,30 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.East
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.West
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -54,6 +59,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,38 +71,41 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
-import com.example.ministage.daemon.ShizukuDaemonClient
-import com.example.ministage.daemon.ShizukuStatus
-import com.example.ministage.ui.AppShortcut
-import com.example.ministage.ui.DefaultShortcuts
-import com.example.ministage.ui.EmptyStageSlotCard
-import com.example.ministage.ui.MiniWindowState
-import com.example.ministage.ui.RailPosition
-import com.example.ministage.ui.SlotRect
-import com.example.ministage.ui.StageSlot
-import com.example.ministage.ui.StageWindowCard
+import com.qtools.workbench.daemon.ShizukuDaemonClient
+import com.qtools.workbench.daemon.ShizukuStatus
+import com.qtools.workbench.ui.AppCatalog
+import com.qtools.workbench.ui.AppEntry
+import com.qtools.workbench.ui.EmptyStageSlotCard
+import com.qtools.workbench.ui.MiniWindowState
+import com.qtools.workbench.ui.RailPosition
+import com.qtools.workbench.ui.SlotRect
+import com.qtools.workbench.ui.StageSlot
+import com.qtools.workbench.ui.StageWindowCard
+import kotlinx.coroutines.launch
 import java.util.UUID
 import kotlin.math.roundToInt
 
 /**
- * Origin-Workbench-style 3-slot Stage interface powered by Shizuku VirtualDisplays.
- *
- * - Top bar switches the 2 inactive preview cards between LEFT / RIGHT / TOP / BOTTOM.
- * - Soft keyboard translates the MAIN window upward without resizing it.
+ * Workbench — 3-slot Stage multitasking powered by Shizuku VirtualDisplays.
  */
 class MainActivity : ComponentActivity() {
 
     private lateinit var shizukuClient: ShizukuDaemonClient
+    private lateinit var appCatalog: AppCatalog
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         shizukuClient = ShizukuDaemonClient(packageName)
         shizukuClient.start()
+        appCatalog = AppCatalog(this)
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                StageWorkbenchScreen(shizukuClient = shizukuClient)
+                WorkbenchScreen(
+                    shizukuClient = shizukuClient,
+                    appCatalog = appCatalog
+                )
             }
         }
     }
@@ -108,17 +117,29 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
+private fun WorkbenchScreen(
+    shizukuClient: ShizukuDaemonClient,
+    appCatalog: AppCatalog
+) {
     val context = LocalContext.current
     val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
     val status by shizukuClient.status.collectAsState()
+    val catalogApps by appCatalog.apps.collectAsState()
+    val favoriteSet by appCatalog.favorites.collectAsState()
+    val isCatalogLoading by appCatalog.isLoading.collectAsState()
+
     val windows = remember { mutableStateListOf<MiniWindowState>() }
     var railPosition by remember { mutableStateOf(RailPosition.LEFT) }
     var pickerTargetSlot by remember { mutableStateOf<StageSlot?>(null) }
     var showSwipeHint by remember { mutableStateOf(true) }
 
-    // Captured once in composition; read inside offset{} so IME animation never recomposes the screen.
     val imeInsets = WindowInsets.ime
+
+    // Preload all launcher apps + icons once on startup so '+' opens instantaneously.
+    LaunchedEffect(Unit) {
+        appCatalog.preloadIfNeeded()
+    }
 
     fun runBoost() {
         val d = shizukuClient.daemon ?: return
@@ -146,13 +167,13 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
     }
 
     fun openAppInSlot(
-        shortcut: AppShortcut,
+        app: AppEntry,
         slot: StageSlot,
         displayWidth: Int,
         displayHeight: Int,
         displayDpi: Int
     ) {
-        val existing = windows.firstOrNull { it.componentName == shortcut.componentName }
+        val existing = windows.firstOrNull { it.componentName == app.componentName }
         if (existing != null) {
             if (existing.slot != slot) {
                 val occupant = windowInSlot(slot)
@@ -166,9 +187,9 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
         windows.add(
             MiniWindowState(
                 id = UUID.randomUUID().toString(),
-                label = shortcut.label,
-                packageName = shortcut.packageName,
-                componentName = shortcut.componentName,
+                label = app.label,
+                packageName = app.packageName,
+                componentName = app.componentName,
                 initialSlot = slot,
                 displayWidth = displayWidth,
                 displayHeight = displayHeight,
@@ -182,9 +203,9 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
     val phoneSwDp = context.resources.configuration.smallestScreenWidthDp.coerceAtLeast(360)
     val phoneAspect = (displayMetrics.widthPixels.toFloat() / displayMetrics.heightPixels.toFloat())
         .coerceIn(0.40f, 0.70f)
-    var targetDisplayW by remember { mutableStateOf(900) }
-    var targetDisplayH by remember { mutableStateOf((900f / phoneAspect).roundToInt()) }
-    var targetDisplayDpi by remember { mutableStateOf((900f * 160f / phoneSwDp).roundToInt().coerceIn(240, 480)) }
+    var targetDisplayW by remember { mutableStateOf(720) }
+    var targetDisplayH by remember { mutableStateOf((720f / phoneAspect).roundToInt()) }
+    var targetDisplayDpi by remember { mutableStateOf((720f * 160f / phoneSwDp).roundToInt().coerceIn(200, 400)) }
 
     Box(
         modifier = Modifier
@@ -201,7 +222,7 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
             .safeDrawingPadding()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Compact top bar: rail position switcher (Left / Right / Top / Bottom)
+            // Compact top bar: rail position switcher + Boost
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -232,15 +253,15 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
                                 .clip(CircleShape)
                                 .background(if (selected) Color(0x44FFFFFF) else Color.Transparent)
                                 .clickable { railPosition = pos }
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             Icon(
                                 imageVector = icon,
                                 contentDescription = pos.label,
                                 tint = if (selected) Color.White else Color(0xFFB0B8C8),
-                                modifier = Modifier.size(15.dp)
+                                modifier = Modifier.size(14.dp)
                             )
                             Text(
                                 text = pos.label,
@@ -275,7 +296,6 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
                 }
             }
 
-            // Main Stage + Inactive Rail workspace
             BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
@@ -296,8 +316,6 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
                 )
                 val mainRect = slotRects.getValue(StageSlot.MAIN)
 
-                // Cap VirtualDisplay width at 720px (aspect-locked) to cut GPU/memory load ~38%
-                // across 3 simultaneous VirtualDisplays while keeping text crisp.
                 val vdW = (mainRect.width.roundToInt() and 1.inv()).coerceIn(540, 720)
                 val vdH = ((vdW / phoneAspect).roundToInt() and 1.inv()).coerceIn(640, 1800)
                 val vdDpi = (vdW * 160f / phoneSwDp).roundToInt().coerceIn(200, 400)
@@ -305,7 +323,6 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
                 targetDisplayH = vdH
                 targetDisplayDpi = vdDpi
 
-                // Deferred IME shift: read only inside offset{} so keyboard opening is 1:1 with zero lag.
                 val imeShiftYProvider: () -> Float = {
                     val imeBottomPx = imeInsets.getBottom(density).toFloat()
                     val mainBottom = mainRect.y + mainRect.height
@@ -318,7 +335,6 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
                     }
                 }
 
-                // Draw frosted '+' placeholders for empty slots
                 StageSlot.entries.forEach { slot ->
                     if (windowInSlot(slot) == null) {
                         EmptyStageSlotCard(
@@ -331,7 +347,6 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
                     }
                 }
 
-                // Persistent VirtualDisplay cards (keyed by id so swaps never reload apps)
                 windows.forEach { win ->
                     key(win.id) {
                         StageWindowCard(
@@ -347,12 +362,11 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
                     }
                 }
 
-                // One-time dismissible swipe hint matching current rail direction
                 val hasSideWindow = windows.any { it.slot.isSide }
                 androidx.compose.animation.AnimatedVisibility(
                     visible = showSwipeHint && hasSideWindow,
-                    enter = fadeIn(),
-                    exit = fadeOut(),
+                    enter = androidx.compose.animation.fadeIn(),
+                    exit = androidx.compose.animation.fadeOut(),
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .padding(bottom = 12.dp)
@@ -391,7 +405,6 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
                     }
                 }
 
-                // Compact Shizuku status banner (only visible until Shizuku is ready)
                 if (status != ShizukuStatus.READY) {
                     Surface(
                         color = Color(0xE61F2430),
@@ -427,77 +440,216 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
     }
 
     pickerTargetSlot?.let { targetSlot ->
-        val installed = remember {
-            val pm = context.packageManager
-            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-            pm.queryIntentActivities(intent, 0)
-                .mapNotNull { info ->
-                    val ai = info.activityInfo ?: return@mapNotNull null
-                    AppShortcut(
-                        label = info.loadLabel(pm).toString(),
-                        packageName = ai.packageName,
-                        componentName = "${ai.packageName}/${ai.name}"
-                    )
-                }
-                .distinctBy { it.componentName }
-                .sortedBy { it.label.lowercase() }
-        }
+        AppPickerDialog(
+            targetSlot = targetSlot,
+            apps = catalogApps,
+            favorites = favoriteSet,
+            isLoading = isCatalogLoading,
+            onToggleFavorite = { appCatalog.toggleFavorite(it) },
+            onRefresh = { scope.launch { appCatalog.preloadIfNeeded(forceRefresh = true) } },
+            onSelectApp = { app ->
+                openAppInSlot(app, targetSlot, targetDisplayW, targetDisplayH, targetDisplayDpi)
+                pickerTargetSlot = null
+            },
+            onDismiss = { pickerTargetSlot = null }
+        )
+    }
+}
 
-        AlertDialog(
-            onDismissRequest = { pickerTargetSlot = null },
-            title = {
+@Composable
+private fun AppPickerDialog(
+    targetSlot: StageSlot,
+    apps: List<AppEntry>,
+    favorites: Set<String>,
+    isLoading: Boolean,
+    onToggleFavorite: (String) -> Unit,
+    onRefresh: () -> Unit,
+    onSelectApp: (AppEntry) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var searchQuery by remember { mutableStateOf("") }
+
+    val filtered = remember(apps, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) apps
+        else apps.filter { it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q) }
+    }
+    val favApps = remember(filtered, favorites) {
+        filtered.filter { favorites.contains(it.componentName) }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
                 Text(
-                    when (targetSlot) {
+                    text = when (targetSlot) {
                         StageSlot.MAIN -> "Open in Main Window"
                         StageSlot.SIDE_TOP -> "Add to Slot 1"
                         StageSlot.SIDE_BOTTOM -> "Add to Slot 2"
-                    }
+                    },
+                    style = MaterialTheme.typography.titleMedium
                 )
-            },
-            text = {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        DefaultShortcuts.forEach { shortcut ->
-                            FilterChip(
-                                selected = windows.any { it.componentName == shortcut.componentName },
-                                onClick = {
-                                    openAppInSlot(shortcut, targetSlot, targetDisplayW, targetDisplayH, targetDisplayDpi)
-                                    pickerTargetSlot = null
-                                },
-                                label = { Text(shortcut.label) }
-                            )
+                IconButton(onClick = onRefresh, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = "Refresh app list",
+                        tint = Color(0xFFB0B8C8),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Search apps...") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Clear",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
-                    }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (favApps.isNotEmpty()) {
                     Spacer(Modifier.height(10.dp))
-                    LazyColumn(
+                    Text(
+                        text = "Favorites",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFFFFD54F)
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(320.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        items(installed) { app ->
+                        favApps.forEach { app ->
+                            Column(
+                                modifier = Modifier
+                                    .width(64.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0x22FFFFFF))
+                                    .clickable { onSelectApp(app) }
+                                    .padding(vertical = 8.dp, horizontal = 4.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                AppIconView(app = app, sizeDp = 36)
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = app.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = if (isLoading && apps.isEmpty()) "Loading apps..." else "All Apps (${filtered.size})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF9AA3B5)
+                )
+                Spacer(Modifier.height(4.dp))
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(300.dp)
+                ) {
+                    items(filtered, key = { it.componentName }) { app ->
+                        val isFav = favorites.contains(app.componentName)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onSelectApp(app) }
+                                .padding(vertical = 6.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            AppIconView(app = app, sizeDp = 34)
+                            Spacer(Modifier.width(12.dp))
                             Text(
                                 text = app.label,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        openAppInSlot(app, targetSlot, targetDisplayW, targetDisplayH, targetDisplayDpi)
-                                        pickerTargetSlot = null
-                                    }
-                                    .padding(vertical = 10.dp)
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f)
                             )
+                            IconButton(
+                                onClick = { onToggleFavorite(app.componentName) },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isFav) Icons.Default.Star else Icons.Default.StarBorder,
+                                    contentDescription = if (isFav) "Unfavorite" else "Favorite",
+                                    tint = if (isFav) Color(0xFFFFD54F) else Color(0xFF8A93A6),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { pickerTargetSlot = null }) { Text("Close") }
             }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        }
+    )
+}
+
+@Composable
+private fun AppIconView(app: AppEntry, sizeDp: Int) {
+    val icon = app.icon
+    if (icon != null) {
+        Image(
+            bitmap = icon,
+            contentDescription = app.label,
+            modifier = Modifier
+                .size(sizeDp.dp)
+                .clip(RoundedCornerShape(10.dp))
         )
+    } else {
+        Box(
+            modifier = Modifier
+                .size(sizeDp.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color(0x33FFFFFF)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.Apps,
+                contentDescription = app.label,
+                tint = Color(0xFFD0D5E0),
+                modifier = Modifier.size((sizeDp * 0.6f).dp)
+            )
+        }
     }
 }
 

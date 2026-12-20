@@ -1,11 +1,11 @@
-package com.example.ministage.daemon
+package com.qtools.workbench.daemon
 
 import android.content.ComponentName
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.IBinder
 import android.util.Log
-import com.example.ministage.BuildConfig
+import com.qtools.workbench.BuildConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow

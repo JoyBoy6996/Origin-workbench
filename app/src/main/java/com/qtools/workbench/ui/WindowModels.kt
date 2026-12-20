@@ -1,15 +1,17 @@
-package com.example.ministage.ui
+package com.qtools.workbench.ui
 
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
 
-data class AppShortcut(
+data class AppEntry(
     val label: String,
     val packageName: String,
-    val componentName: String
+    val componentName: String,
+    val icon: ImageBitmap? = null
 )
 
 /**
@@ -38,9 +40,6 @@ enum class StageSlot {
 
 /**
  * Live state for one app hosted inside a Shizuku VirtualDisplay.
- *
- * Logical resolution defaults (720x1280 @ 240 dpi) keep 3 simultaneous displays
- * responsive on 8 GB RAM devices.
  */
 @Stable
 class MiniWindowState(
@@ -57,24 +56,3 @@ class MiniWindowState(
     var displayId by mutableIntStateOf(-1)
     var launched by mutableStateOf(false)
 }
-
-/**
- * Quick-launch shortcuts pinned at the top of the app picker.
- */
-val DefaultShortcuts = listOf(
-    AppShortcut(
-        label = "Chrome",
-        packageName = "com.android.chrome",
-        componentName = "com.android.chrome/com.google.android.apps.chrome.Main"
-    ),
-    AppShortcut(
-        label = "NagramX",
-        packageName = "fork.risin42.nagramx",
-        componentName = "fork.risin42.nagramx/org.telegram.messenger.AquaIcon"
-    ),
-    AppShortcut(
-        label = "X",
-        packageName = "com.twitter.android",
-        componentName = "com.twitter.android/.StartActivity"
-    )
-)

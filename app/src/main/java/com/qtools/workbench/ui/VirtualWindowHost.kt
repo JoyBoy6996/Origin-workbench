@@ -1,11 +1,8 @@
-package com.example.ministage.ui
+package com.qtools.workbench.ui
 
 import android.annotation.SuppressLint
-import android.graphics.Bitmap
-import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
-import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.Process
 import android.os.SystemClock
@@ -64,7 +61,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -74,7 +70,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
-import com.example.ministage.daemon.IDisplayDaemon
+import com.qtools.workbench.daemon.IDisplayDaemon
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -122,7 +118,7 @@ fun StageWindowCard(
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
                 runnable.run()
             }.apply {
-                name = "MiniStage-Input-${window.label}"
+                name = "Workbench-Input-${window.label}"
                 isDaemon = true
             }
         }
@@ -142,9 +138,6 @@ fun StageWindowCard(
         else -> 0f
     }
 
-    // Smooth slot transition animations.
-    // Note: swipe offsets & IME shift are read directly inside offset{} so both
-    // side swipes and keyboard opening track 1:1 with zero animation lag or recomposition.
     val animSpec = tween<Float>(durationMillis = 240, easing = FastOutSlowInEasing)
     val animX by animateFloatAsState(targetRect.x, animSpec, label = "winX")
     val animY by animateFloatAsState(targetRect.y, animSpec, label = "winY")
@@ -156,8 +149,8 @@ fun StageWindowCard(
 
     val appIconBitmap = remember(window.packageName) {
         runCatching {
-            val d: Drawable = context.packageManager.getApplicationIcon(window.packageName)
-            drawableToBitmap(d, 72)
+            val d = context.packageManager.getApplicationIcon(window.packageName)
+            AppCatalog.drawableToImageBitmap(d, 72)
         }.getOrNull()
     }
 
@@ -207,7 +200,6 @@ fun StageWindowCard(
                 shape = shape
             )
     ) {
-        // Persistent TextureView bound to this window's VirtualDisplay
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -226,7 +218,7 @@ fun StageWindowCard(
                             if (window.displayId < 0) {
                                 val id = runCatching {
                                     d.createVirtualDisplay(
-                                        "MiniStage-${window.label}",
+                                        "Workbench-${window.label}",
                                         window.displayWidth,
                                         window.displayHeight,
                                         window.displayDpi,
@@ -264,7 +256,6 @@ fun StageWindowCard(
                     }
 
                     setOnTouchListener { v, event ->
-                        // Only forward direct touches when this window is in the MAIN stage.
                         if (window.slot != StageSlot.MAIN) return@setOnTouchListener false
                         val d = daemon ?: return@setOnTouchListener false
                         val id = window.displayId
@@ -275,7 +266,6 @@ fun StageWindowCard(
                             MotionEvent.ACTION_DOWN -> {
                                 v.parent?.requestDisallowInterceptTouchEvent(true)
                                 if (showMainActions) showMainActions = false
-                                // Unbuffered dispatch avoids vsync batching so Chrome micro-swipes register cleanly.
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                     v.requestUnbufferedDispatch(event)
                                 }
@@ -330,7 +320,6 @@ fun StageWindowCard(
         }
 
         if (isMain) {
-            // Compact centered top pill handle (leaves app top-left / top-right corners tappable)
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -417,7 +406,6 @@ fun StageWindowCard(
                 }
             }
 
-            // Subtle bottom-right curved corner handle
             Canvas(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -435,7 +423,6 @@ fun StageWindowCard(
                 )
             }
         } else {
-            // Side card gesture overlay: Tap -> Swap with MAIN, Swipe outward -> Remove
             val dragModifier = when (railPosition) {
                 RailPosition.LEFT -> Modifier.pointerInput(window.id, railPosition) {
                     detectHorizontalDragGestures(
@@ -521,7 +508,7 @@ fun StageWindowCard(
 
             if (appIconBitmap != null) {
                 Image(
-                    bitmap = appIconBitmap.asImageBitmap(),
+                    bitmap = appIconBitmap,
                     contentDescription = window.label,
                     modifier = Modifier
                         .align(Alignment.BottomStart)
@@ -594,12 +581,4 @@ fun EmptyStageSlotCard(
             modifier = Modifier.size(if (isMain) 44.dp else 28.dp)
         )
     }
-}
-
-private fun drawableToBitmap(drawable: Drawable, sizePx: Int): Bitmap {
-    val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
-    val canvas = AndroidCanvas(bitmap)
-    drawable.setBounds(0, 0, canvas.width, canvas.height)
-    drawable.draw(canvas)
-    return bitmap
 }

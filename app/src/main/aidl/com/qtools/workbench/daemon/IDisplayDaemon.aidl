@@ -1,4 +1,4 @@
-package com.example.ministage.daemon;
+package com.qtools.workbench.daemon;
 
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -6,9 +6,6 @@ import android.view.Surface;
 
 /**
  * IPC contract between the Compose UI process and the Shizuku UserService (UID 2000).
- *
- * Inspired by OpalDesk's bridge/ daemon design, simplified into a single Shizuku UserService
- * so no standalone socket/dex bootstrap is required for a personal prototype.
  */
 interface IDisplayDaemon {
     /** Creates a VirtualDisplay bound to [surface] and returns its displayId (>= 0), or -1 on error. */
