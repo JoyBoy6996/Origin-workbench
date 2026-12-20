@@ -1,4 +1,4 @@
-name: Build MiniStage Debug APK
+name: Build MiniStage ARM64 APK
 
 on:
   push:
@@ -23,11 +23,14 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Build Debug APK
-        run: gradle :app:assembleDebug --no-daemon
+      - name: Build ARM64 Minified APK
+        run: gradle :app:assembleRelease --no-daemon
 
-      - name: Upload Debug APK
+      - name: Show APK size
+        run: ls -lh app/build/outputs/apk/release/app-release.apk
+
+      - name: Upload ARM64 APK
         uses: actions/upload-artifact@v4
         with:
-          name: ministage-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: ministage-arm64-apk
+          path: app/build/outputs/apk/release/app-release.apk
