@@ -1,0 +1,46 @@
+package com.example.ministage.daemon;
+
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.Surface;
+
+/**
+ * IPC contract between the Compose UI process and the Shizuku UserService (UID 2000).
+ *
+ * Inspired by OpalDesk's bridge/ daemon design, simplified into a single Shizuku UserService
+ * so no standalone socket/dex bootstrap is required for a personal prototype.
+ */
+interface IDisplayDaemon {
+    /** Creates a VirtualDisplay bound to [surface] and returns its displayId (>= 0), or -1 on error. */
+    int createVirtualDisplay(
+        String name,
+        int width,
+        int height,
+        int densityDpi,
+        in Surface surface
+    );
+
+    /** Resizes an existing VirtualDisplay only after the user finishes dragging the resize handle. */
+    void resizeVirtualDisplay(int displayId, int width, int height, int densityDpi);
+
+    /** Swaps the backing Surface (e.g. when a TextureView is recreated or parked/unparked). */
+    void setVirtualDisplaySurface(int displayId, in Surface surface);
+
+    /** Releases a VirtualDisplay and frees its slot. */
+    void releaseVirtualDisplay(int displayId);
+
+    /** Launches [componentName] (e.g. "pkg/cls") directly onto [displayId]. Returns true on success. */
+    boolean launchOnDisplay(int displayId, String componentName);
+
+    /** Injects a MotionEvent mapped to [displayId]. */
+    boolean injectMotion(int displayId, in MotionEvent event);
+
+    /** Injects a KeyEvent (e.g. Back) mapped to [displayId]. */
+    boolean injectKey(int displayId, in KeyEvent event);
+
+    /** Returns the UID this daemon runs under (2000 for shell via Shizuku). */
+    int getUid();
+
+    /** Mandatory Shizuku UserService teardown hook. */
+    void destroy();
+}
