@@ -154,7 +154,15 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
                 copy.source = InputDevice.SOURCE_TOUCHSCREEN
             }
             setDisplayId(copy, displayId)
-            injectInputEvent(copy, INJECT_INPUT_EVENT_MODE_ASYNC)
+            // Use WAIT_FOR_RESULT (1) on DOWN/UP/CANCEL so strict gesture detectors like Chrome
+            // never drop a tap or receive MOVE out of order, and ASYNC (0) on MOVE for smoothness.
+            val mode = when (copy.actionMasked) {
+                MotionEvent.ACTION_DOWN,
+                MotionEvent.ACTION_UP,
+                MotionEvent.ACTION_CANCEL -> INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT
+                else -> INJECT_INPUT_EVENT_MODE_ASYNC
+            }
+            injectInputEvent(copy, mode)
         } catch (t: Throwable) {
             if (event.actionMasked != MotionEvent.ACTION_MOVE) {
                 Log.w(TAG, "injectMotion($displayId, action=${event.actionMasked}) failed: ${t.message}")
@@ -242,7 +250,8 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
         private const val FLAG_TRUSTED = 1 shl 10
         private const val FLAG_OWN_DISPLAY_GROUP = 1 shl 11
 
-        // InputManager.INJECT_INPUT_EVENT_MODE_ASYNC
+        // InputManager injection modes
         private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
+        private const val INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT = 1
     }
 }

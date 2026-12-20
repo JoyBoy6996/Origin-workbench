@@ -13,10 +13,20 @@ data class AppShortcut(
 )
 
 /**
+ * Where the 2 inactive preview cards are docked relative to the main interactive window.
+ */
+enum class RailPosition(val label: String) {
+    LEFT("Left"),
+    RIGHT("Right"),
+    TOP("Top"),
+    BOTTOM("Bottom")
+}
+
+/**
  * The 3 fixed slots of the Stage Workbench interface:
- * - [MAIN]: large interactive window on the right
- * - [SIDE_TOP]: top angled preview card on the left
- * - [SIDE_BOTTOM]: bottom angled preview card on the left
+ * - [MAIN]: large interactive window
+ * - [SIDE_TOP]: first inactive angled preview card
+ * - [SIDE_BOTTOM]: second inactive angled preview card
  */
 enum class StageSlot {
     MAIN,

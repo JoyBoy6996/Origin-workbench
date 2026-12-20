@@ -17,19 +17,24 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.East
+import androidx.compose.material.icons.filled.West
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -56,7 +61,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.example.ministage.daemon.ShizukuDaemonClient
@@ -65,6 +69,7 @@ import com.example.ministage.ui.AppShortcut
 import com.example.ministage.ui.DefaultShortcuts
 import com.example.ministage.ui.EmptyStageSlotCard
 import com.example.ministage.ui.MiniWindowState
+import com.example.ministage.ui.RailPosition
 import com.example.ministage.ui.SlotRect
 import com.example.ministage.ui.StageSlot
 import com.example.ministage.ui.StageWindowCard
@@ -74,9 +79,8 @@ import kotlin.math.roundToInt
 /**
  * Origin-Workbench-style 3-slot Stage interface powered by Shizuku VirtualDisplays.
  *
- * - Right side: 1 large interactive MAIN window
- * - Left side: 2 angled 3D-perspective SIDE cards (tap to swap with MAIN, swipe left to remove)
- * - Empty slots show a frosted '+' card to add any app
+ * - Top bar switches the 2 inactive preview cards between LEFT / RIGHT / TOP / BOTTOM.
+ * - Soft keyboard translates the MAIN window upward without resizing it.
  */
 class MainActivity : ComponentActivity() {
 
@@ -104,10 +108,15 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
     val context = LocalContext.current
+    val density = LocalDensity.current
     val status by shizukuClient.status.collectAsState()
     val windows = remember { mutableStateListOf<MiniWindowState>() }
+    var railPosition by remember { mutableStateOf(RailPosition.LEFT) }
     var pickerTargetSlot by remember { mutableStateOf<StageSlot?>(null) }
     var showSwipeHint by remember { mutableStateOf(true) }
+
+    // Read keyboard height WITHOUT resizing the activity (adjustNothing in Manifest).
+    val imeBottomPx = WindowInsets.ime.getBottom(density).toFloat()
 
     fun windowInSlot(slot: StageSlot): MiniWindowState? =
         windows.firstOrNull { it.slot == slot }
@@ -116,7 +125,6 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
         if (clicked.slot == StageSlot.MAIN) return
         val clickedSlot = clicked.slot
         val currentMain = windowInSlot(StageSlot.MAIN)
-        // Swap slot assignments in place so neither VirtualDisplay is torn down or reloaded.
         clicked.slot = StageSlot.MAIN
         if (currentMain != null) {
             currentMain.slot = clickedSlot
@@ -140,7 +148,6 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
             }
             return
         }
-        // If replacing an existing app in this slot, remove it first.
         windowInSlot(slot)?.let { windows.remove(it) }
         windows.add(
             MiniWindowState(
@@ -156,7 +163,6 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
         )
     }
 
-    // Track current VirtualDisplay specs computed from the real workspace size & phone DPI
     val displayMetrics = context.resources.displayMetrics
     val phoneSwDp = context.resources.configuration.smallestScreenWidthDp.coerceAtLeast(360)
     val phoneAspect = (displayMetrics.widthPixels.toFloat() / displayMetrics.heightPixels.toFloat())
@@ -165,7 +171,6 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
     var targetDisplayH by remember { mutableStateOf((900f / phoneAspect).roundToInt()) }
     var targetDisplayDpi by remember { mutableStateOf((900f * 160f / phoneSwDp).roundToInt().coerceIn(240, 480)) }
 
-    // Dark frosted gradient backdrop matching the reference Stage aesthetic
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -180,155 +185,197 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
             )
             .safeDrawingPadding()
     ) {
-        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val density = LocalDensity.current
-            val areaW = with(density) { maxWidth.toPx() }
-            val areaH = with(density) { maxHeight.toPx() }
-            val gapPx = with(density) { 16.dp.toPx() }
-
-            // Geometry locked to the phone's real aspect ratio so NOTHING ever squishes.
-            // Right MAIN stage (~73% width, max 84% height, vertically centered)
-            val maxMainW = areaW * 0.73f
-            val maxMainH = areaH * 0.84f
-            val mainH: Float
-            val mainW: Float
-            if (maxMainW / phoneAspect <= maxMainH) {
-                mainW = maxMainW
-                mainH = maxMainW / phoneAspect
-            } else {
-                mainH = maxMainH
-                mainW = maxMainH * phoneAspect
-            }
-            val mainX = areaW - mainW - with(density) { 10.dp.toPx() }
-            val mainY = (areaH - mainH) / 2f
-
-            // Match VirtualDisplay buffer to the exact Main Stage pixel size (even integers)
-            // and scale DPI to match the phone's real smallestScreenWidthDp.
-            val vdW = (mainW.roundToInt() and 1.inv()).coerceIn(640, 1280)
-            val vdH = (mainH.roundToInt() and 1.inv()).coerceIn(640, 2800)
-            val vdDpi = (vdW * 160f / phoneSwDp).roundToInt().coerceIn(220, 480)
-            targetDisplayW = vdW
-            targetDisplayH = vdH
-            targetDisplayDpi = vdDpi
-
-            // Left 2-slot angled rail locked to the EXACT same aspect ratio (zero squish)
-            val sideX = areaW * 0.025f
-            val availLeftW = (mainX - sideX - with(density) { 12.dp.toPx() }).coerceAtLeast(160f)
-            val maxSideH = ((areaH * 0.76f) - gapPx) / 2f
-            val sideW: Float
-            val sideH: Float
-            if (availLeftW / phoneAspect <= maxSideH) {
-                sideW = availLeftW
-                sideH = availLeftW / phoneAspect
-            } else {
-                sideH = maxSideH
-                sideW = maxSideH * phoneAspect
-            }
-            val railTotalH = sideH * 2f + gapPx
-            val railTopY = (areaH - railTotalH) / 2f
-
-            val slotRects = mapOf(
-                StageSlot.MAIN to SlotRect(mainX, mainY, mainW, mainH),
-                StageSlot.SIDE_TOP to SlotRect(sideX, railTopY, sideW, sideH),
-                StageSlot.SIDE_BOTTOM to SlotRect(sideX, railTopY + sideH + gapPx, sideW, sideH)
-            )
-
-            // Draw frosted '+' placeholders for empty slots
-            StageSlot.entries.forEach { slot ->
-                if (windowInSlot(slot) == null) {
-                    val rect = slotRects.getValue(slot)
-                    EmptyStageSlotCard(
-                        rect = rect,
-                        isMain = slot == StageSlot.MAIN,
-                        enabled = status == ShizukuStatus.READY,
-                        onClick = { pickerTargetSlot = slot }
-                    )
-                }
-            }
-
-            // Render active windows keyed by window.id so TextureViews stay alive across swaps
-            windows.forEach { win ->
-                key(win.id) {
-                    StageWindowCard(
-                        window = win,
-                        targetRect = slotRects.getValue(win.slot),
-                        daemon = shizukuClient.daemon,
-                        onSwapToMain = { swapToMain(win) },
-                        onRemove = { windows.remove(win) },
-                        onReplace = { pickerTargetSlot = win.slot }
-                    )
-                }
-            }
-
-            // One-time dismissible hint over the rail edge (matches reference screenshot)
-            val hasSideWindow = windows.any { it.slot.isSide }
-            AnimatedVisibility(
-                visible = showSwipeHint && hasSideWindow,
-                enter = fadeIn(),
-                exit = fadeOut(),
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Compact top bar: rail position switcher (Left / Right / Top / Bottom)
+            Row(
                 modifier = Modifier
-                    .zIndex(20f)
-                    .offset {
-                        IntOffset(
-                            (mainX + with(density) { 12.dp.toPx() }).roundToInt(),
-                            (railTopY + sideH - with(density) { 20.dp.toPx() }).roundToInt()
-                        )
-                    }
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .zIndex(25f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
             ) {
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xE03A3D45))
-                        .border(0.75.dp, Color(0x33FFFFFF), RoundedCornerShape(14.dp))
-                        .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                        .clip(CircleShape)
+                        .background(Color(0xB81B1F29))
+                        .border(0.75.dp, Color(0x33FFFFFF), CircleShape)
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "Swipe left to delete app",
-                        color = Color.White,
-                        style = MaterialTheme.typography.bodySmall
+                    val items = listOf(
+                        RailPosition.LEFT to Icons.Default.West,
+                        RailPosition.RIGHT to Icons.Default.East,
+                        RailPosition.TOP to Icons.Default.ArrowUpward,
+                        RailPosition.BOTTOM to Icons.Default.ArrowDownward
                     )
-                    IconButton(
-                        onClick = { showSwipeHint = false },
-                        modifier = Modifier.size(28.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Dismiss hint",
-                            tint = Color(0xFFD0D5E0),
-                            modifier = Modifier.size(16.dp)
-                        )
+                    items.forEach { (pos, icon) ->
+                        val selected = railPosition == pos
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (selected) Color(0x44FFFFFF) else Color.Transparent)
+                                .clickable { railPosition = pos }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = pos.label,
+                                tint = if (selected) Color.White else Color(0xFFB0B8C8),
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = pos.label,
+                                color = if (selected) Color.White else Color(0xFFB0B8C8),
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
                     }
                 }
             }
 
-            // Compact Shizuku status banner (only visible until Shizuku is ready)
-            if (status != ShizukuStatus.READY) {
-                Surface(
-                    color = Color(0xE61F2430),
-                    shape = RoundedCornerShape(18.dp),
+            // Main Stage + Inactive Rail workspace
+            BoxWithConstraints(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                val areaW = with(density) { maxWidth.toPx() }
+                val areaH = with(density) { maxHeight.toPx() }
+                val gapPx = with(density) { 14.dp.toPx() }
+                val edgePadPx = with(density) { 10.dp.toPx() }
+
+                val slotRects = computeSlotRects(
+                    railPosition = railPosition,
+                    areaW = areaW,
+                    areaH = areaH,
+                    phoneAspect = phoneAspect,
+                    gapPx = gapPx,
+                    edgePadPx = edgePadPx
+                )
+                val mainRect = slotRects.getValue(StageSlot.MAIN)
+
+                // Match VirtualDisplay size to Main Stage pixel size (even ints) & real phone DPI.
+                val vdW = (mainRect.width.roundToInt() and 1.inv()).coerceIn(640, 1280)
+                val vdH = (mainRect.height.roundToInt() and 1.inv()).coerceIn(640, 2800)
+                val vdDpi = (vdW * 160f / phoneSwDp).roundToInt().coerceIn(220, 480)
+                targetDisplayW = vdW
+                targetDisplayH = vdH
+                targetDisplayDpi = vdDpi
+
+                // Translate MAIN window UP cleanly when the keyboard opens instead of resizing it.
+                val mainBottom = mainRect.y + mainRect.height
+                val overlap = (mainBottom + imeBottomPx) - areaH
+                val imeShiftY = if (imeBottomPx > 0f && overlap > 0f) {
+                    -overlap.coerceAtMost(mainRect.y - edgePadPx)
+                } else {
+                    0f
+                }
+
+                // Draw frosted '+' placeholders for empty slots
+                StageSlot.entries.forEach { slot ->
+                    if (windowInSlot(slot) == null) {
+                        EmptyStageSlotCard(
+                            rect = slotRects.getValue(slot),
+                            isMain = slot == StageSlot.MAIN,
+                            railPosition = railPosition,
+                            enabled = status == ShizukuStatus.READY,
+                            onClick = { pickerTargetSlot = slot }
+                        )
+                    }
+                }
+
+                // Persistent VirtualDisplay cards (keyed by id so swaps never reload apps)
+                windows.forEach { win ->
+                    key(win.id) {
+                        StageWindowCard(
+                            window = win,
+                            targetRect = slotRects.getValue(win.slot),
+                            railPosition = railPosition,
+                            imeShiftY = imeShiftY,
+                            daemon = shizukuClient.daemon,
+                            onSwapToMain = { swapToMain(win) },
+                            onRemove = { windows.remove(win) },
+                            onReplace = { pickerTargetSlot = win.slot }
+                        )
+                    }
+                }
+
+                // One-time dismissible swipe hint matching current rail direction
+                val hasSideWindow = windows.any { it.slot.isSide }
+                AnimatedVisibility(
+                    visible = showSwipeHint && hasSideWindow,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
                     modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 12.dp, start = 16.dp, end = 16.dp)
-                        .zIndex(30f)
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 12.dp)
+                        .zIndex(20f)
                 ) {
+                    val dirWord = when (railPosition) {
+                        RailPosition.LEFT -> "left"
+                        RailPosition.RIGHT -> "right"
+                        RailPosition.TOP -> "up"
+                        RailPosition.BOTTOM -> "down"
+                    }
                     Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xE03A3D45))
+                            .border(0.75.dp, Color(0x33FFFFFF), RoundedCornerShape(14.dp))
+                            .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = when (status) {
-                                ShizukuStatus.CONNECTING -> "Connecting to Shizuku..."
-                                ShizukuStatus.NEEDS_PERMISSION -> "Grant Shizuku permission to start"
-                                ShizukuStatus.NOT_RUNNING -> "Shizuku is not running"
-                                ShizukuStatus.READY -> ""
-                            },
-                            color = Color(0xFFFFCC80),
+                            text = "Swipe $dirWord on a side app to remove",
+                            color = Color.White,
                             style = MaterialTheme.typography.bodySmall
                         )
-                        Button(onClick = { shizukuClient.requestPermission() }) {
-                            Text(if (status == ShizukuStatus.NEEDS_PERMISSION) "Grant" else "Retry")
+                        IconButton(
+                            onClick = { showSwipeHint = false },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Dismiss hint",
+                                tint = Color(0xFFD0D5E0),
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Compact Shizuku status banner (only visible until Shizuku is ready)
+                if (status != ShizukuStatus.READY) {
+                    Surface(
+                        color = Color(0xE61F2430),
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 8.dp, start = 16.dp, end = 16.dp)
+                            .zIndex(30f)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = when (status) {
+                                    ShizukuStatus.CONNECTING -> "Connecting to Shizuku..."
+                                    ShizukuStatus.NEEDS_PERMISSION -> "Grant Shizuku permission to start"
+                                    ShizukuStatus.NOT_RUNNING -> "Shizuku is not running"
+                                    ShizukuStatus.READY -> ""
+                                },
+                                color = Color(0xFFFFCC80),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Button(onClick = { shizukuClient.requestPermission() }) {
+                                Text(if (status == ShizukuStatus.NEEDS_PERMISSION) "Grant" else "Retry")
+                            }
                         }
                     }
                 }
@@ -336,7 +383,6 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
         }
     }
 
-    // Compact App Picker when tapping '+' or Replace
     pickerTargetSlot?.let { targetSlot ->
         val installed = remember {
             val pm = context.packageManager
@@ -360,14 +406,13 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
                 Text(
                     when (targetSlot) {
                         StageSlot.MAIN -> "Open in Main Window"
-                        StageSlot.SIDE_TOP -> "Add to Top Left Slot"
-                        StageSlot.SIDE_BOTTOM -> "Add to Bottom Left Slot"
+                        StageSlot.SIDE_TOP -> "Add to Slot 1"
+                        StageSlot.SIDE_BOTTOM -> "Add to Slot 2"
                     }
                 )
             },
             text = {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    // Quick-launch shortcuts pinned at top
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -410,5 +455,100 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
                 TextButton(onClick = { pickerTargetSlot = null }) { Text("Close") }
             }
         )
+    }
+}
+
+/**
+ * Computes aspect-locked rects for MAIN + 2 inactive slots for all 4 rail positions.
+ */
+private fun computeSlotRects(
+    railPosition: RailPosition,
+    areaW: Float,
+    areaH: Float,
+    phoneAspect: Float,
+    gapPx: Float,
+    edgePadPx: Float
+): Map<StageSlot, SlotRect> {
+    return when (railPosition) {
+        RailPosition.LEFT, RailPosition.RIGHT -> {
+            val maxMainW = areaW * 0.73f
+            val maxMainH = areaH * 0.88f
+            val mainW: Float
+            val mainH: Float
+            if (maxMainW / phoneAspect <= maxMainH) {
+                mainW = maxMainW
+                mainH = maxMainW / phoneAspect
+            } else {
+                mainH = maxMainH
+                mainW = maxMainH * phoneAspect
+            }
+            val mainY = (areaH - mainH) / 2f
+            val mainX = if (railPosition == RailPosition.LEFT) {
+                areaW - mainW - edgePadPx
+            } else {
+                edgePadPx
+            }
+
+            val availSideW = (areaW - mainW - edgePadPx * 2f - gapPx).coerceAtLeast(150f)
+            val maxSideH = ((areaH * 0.76f) - gapPx) / 2f
+            val sideW: Float
+            val sideH: Float
+            if (availSideW / phoneAspect <= maxSideH) {
+                sideW = availSideW
+                sideH = availSideW / phoneAspect
+            } else {
+                sideH = maxSideH
+                sideW = maxSideH * phoneAspect
+            }
+            val sideX = if (railPosition == RailPosition.LEFT) {
+                edgePadPx
+            } else {
+                areaW - sideW - edgePadPx
+            }
+            val railTopY = (areaH - (sideH * 2f + gapPx)) / 2f
+
+            mapOf(
+                StageSlot.MAIN to SlotRect(mainX, mainY, mainW, mainH),
+                StageSlot.SIDE_TOP to SlotRect(sideX, railTopY, sideW, sideH),
+                StageSlot.SIDE_BOTTOM to SlotRect(sideX, railTopY + sideH + gapPx, sideW, sideH)
+            )
+        }
+
+        RailPosition.TOP, RailPosition.BOTTOM -> {
+            val railH = (areaH * 0.19f).coerceAtLeast(170f)
+            val sideH = railH
+            val sideW = sideH * phoneAspect
+            val sidePairW = sideW * 2f + gapPx
+            val sideStartX = (areaW - sidePairW) / 2f
+            val sideY = if (railPosition == RailPosition.TOP) {
+                edgePadPx
+            } else {
+                areaH - sideH - edgePadPx
+            }
+
+            val maxMainH = (areaH - railH - edgePadPx * 2f - gapPx).coerceAtLeast(360f)
+            val maxMainW = areaW * 0.90f
+            val mainW: Float
+            val mainH: Float
+            if (maxMainW / phoneAspect <= maxMainH) {
+                mainW = maxMainW
+                mainH = maxMainW / phoneAspect
+            } else {
+                mainH = maxMainH
+                mainW = maxMainH * phoneAspect
+            }
+            val mainX = (areaW - mainW) / 2f
+            val mainY = if (railPosition == RailPosition.TOP) {
+                sideY + sideH + gapPx + ((maxMainH - mainH) / 2f)
+            } else {
+                edgePadPx + ((maxMainH - mainH) / 2f)
+            }
+
+            mapOf(
+                StageSlot.MAIN to SlotRect(mainX, mainY, mainW, mainH),
+                StageSlot.SIDE_TOP to SlotRect(sideStartX, sideY, sideW, sideH),
+                StageSlot.SIDE_BOTTOM to SlotRect(sideStartX + sideW + gapPx, sideY, sideW, sideH)
+            )
+        }
     }
 }

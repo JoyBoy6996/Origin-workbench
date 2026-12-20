@@ -6,13 +6,13 @@ import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.Drawable
+import android.os.Build
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
-import java.util.concurrent.Executors
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -26,11 +26,11 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -74,6 +74,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import com.example.ministage.daemon.IDisplayDaemon
+import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 data class SlotRect(
@@ -85,17 +87,19 @@ data class SlotRect(
 
 /**
  * Renders one persistent VirtualDisplay window and animates seamlessly between
- * the right MAIN stage (flat, interactive) and the left angled SIDE cards
- * (3D tilt, tap-to-swap, swipe-left-to-remove).
+ * the MAIN stage (flat, interactive) and the 2 inactive SIDE cards
+ * (3D tilt matched to [railPosition], tap-to-swap, swipe-outward-to-remove).
  *
  * Always wrapped in `key(window.id)` by the caller so the TextureView and Surface
- * stay alive across swaps with zero black flash or app reload.
+ * stay alive across swaps and rail-position changes with zero reload.
  */
 @SuppressLint("ClickableViewAccessibility")
 @Composable
 fun StageWindowCard(
     window: MiniWindowState,
     targetRect: SlotRect,
+    railPosition: RailPosition,
+    imeShiftY: Float,
     daemon: IDisplayDaemon?,
     onSwapToMain: () -> Unit,
     onRemove: () -> Unit,
@@ -107,24 +111,41 @@ fun StageWindowCard(
     val surfaceHolder = remember(window.id) { arrayOfNulls<Surface>(1) }
     var showMainActions by remember(window.id) { mutableStateOf(false) }
     var swipeOffsetX by remember(window.id) { mutableFloatStateOf(0f) }
+    var swipeOffsetY by remember(window.id) { mutableFloatStateOf(0f) }
 
-    // Dedicated single-thread FIFO executor so Binder IPC never stalls the UI thread
+    // Dedicated single-thread FIFO executor so Binder IPC never stalls Compose frames
     // while strictly preserving MotionEvent order (DOWN -> MOVE -> UP).
     val inputExecutor = remember(window.id) { Executors.newSingleThreadExecutor() }
     val touchMatrix = remember(window.id) { Matrix() }
 
-    // Smooth slot transition animations (Main <-> Side Rail).
-    // Note: swipeOffsetX is applied directly in offset{} below so side-card swipes
-    // track the finger 1:1 with zero animation lag.
+    val targetTiltY = when {
+        isMain -> 0f
+        railPosition == RailPosition.LEFT -> 22f
+        railPosition == RailPosition.RIGHT -> -22f
+        else -> 0f
+    }
+    val targetTiltX = when {
+        isMain -> 0f
+        railPosition == RailPosition.TOP -> -18f
+        railPosition == RailPosition.BOTTOM -> 18f
+        else -> 0f
+    }
+
+    // Smooth slot transition animations.
+    // Note: swipe offsets are applied directly inside offset{} so swipes track 1:1 with zero lag.
     val animSpec = tween<Float>(durationMillis = 260, easing = FastOutSlowInEasing)
     val animX by animateFloatAsState(targetRect.x, animSpec, label = "winX")
-    val animY by animateFloatAsState(targetRect.y, animSpec, label = "winY")
+    val animY by animateFloatAsState(
+        targetValue = if (isMain) targetRect.y + imeShiftY else targetRect.y,
+        animationSpec = animSpec,
+        label = "winY"
+    )
     val animW by animateFloatAsState(targetRect.width, animSpec, label = "winW")
     val animH by animateFloatAsState(targetRect.height, animSpec, label = "winH")
-    val animTilt by animateFloatAsState(if (isMain) 0f else 22f, animSpec, label = "winTilt")
+    val animTiltY by animateFloatAsState(targetTiltY, animSpec, label = "winTiltY")
+    val animTiltX by animateFloatAsState(targetTiltX, animSpec, label = "winTiltX")
     val animCorner by animateFloatAsState(if (isMain) 26f else 18f, animSpec, label = "winCorner")
 
-    // Load small app icon badge for side cards
     val appIconBitmap = remember(window.packageName) {
         runCatching {
             val d: Drawable = context.packageManager.getApplicationIcon(window.packageName)
@@ -132,7 +153,6 @@ fun StageWindowCard(
         }.getOrNull()
     }
 
-    // Release the backing VirtualDisplay and input executor only when this window is truly removed.
     DisposableEffect(window.id, daemon) {
         onDispose {
             inputExecutor.shutdownNow()
@@ -145,18 +165,29 @@ fun StageWindowCard(
         }
     }
 
+    val swipeDistance = if (railPosition == RailPosition.LEFT || railPosition == RailPosition.RIGHT) {
+        abs(swipeOffsetX)
+    } else {
+        abs(swipeOffsetY)
+    }
     val shape = RoundedCornerShape(animCorner.dp)
 
     Box(
         modifier = Modifier
-            .offset { IntOffset((animX + swipeOffsetX).roundToInt(), animY.roundToInt()) }
+            .offset {
+                IntOffset(
+                    (animX + swipeOffsetX).roundToInt(),
+                    (animY + swipeOffsetY).roundToInt()
+                )
+            }
             .zIndex(if (isMain) 10f else 2f)
             .width(with(density) { animW.toDp() })
             .height(with(density) { animH.toDp() })
             .graphicsLayer {
-                rotationY = animTilt
+                rotationY = animTiltY
+                rotationX = animTiltX
                 cameraDistance = 14f * density.density
-                alpha = (1f + (swipeOffsetX / 260f)).coerceIn(0.25f, 1f)
+                alpha = (1f - (swipeDistance / 260f)).coerceIn(0.25f, 1f)
             }
             .shadow(if (isMain) 22.dp else 10.dp, shape)
             .clip(shape)
@@ -232,9 +263,16 @@ fun StageWindowCard(
                             return@setOnTouchListener false
                         }
                         when (event.actionMasked) {
-                            MotionEvent.ACTION_DOWN -> v.parent?.requestDisallowInterceptTouchEvent(true)
-                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                            MotionEvent.ACTION_DOWN -> {
+                                v.parent?.requestDisallowInterceptTouchEvent(true)
+                                // Unbuffered dispatch avoids vsync batching so Chrome micro-swipes register cleanly.
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                    v.requestUnbufferedDispatch(event)
+                                }
+                            }
+                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                                 v.parent?.requestDisallowInterceptTouchEvent(false)
+                            }
                         }
                         val scaleX = window.displayWidth.toFloat() / v.width.toFloat()
                         val scaleY = window.displayHeight.toFloat() / v.height.toFloat()
@@ -244,7 +282,6 @@ fun StageWindowCard(
                         if (mapped.source == InputDevice.SOURCE_UNKNOWN) {
                             mapped.source = InputDevice.SOURCE_TOUCHSCREEN
                         }
-                        // Dispatch off the UI thread so high-rate swipes never stall Compose frames.
                         if (!inputExecutor.isShutdown) {
                             try {
                                 inputExecutor.execute {
@@ -267,7 +304,6 @@ fun StageWindowCard(
             }
         )
 
-        // Loading state overlay until VirtualDisplay is ready
         if (window.displayId < 0) {
             Box(
                 modifier = Modifier
@@ -284,7 +320,7 @@ fun StageWindowCard(
         }
 
         if (isMain) {
-            // Minimal centered top pill handle (compact hit width so app top corners stay tappable)
+            // Compact centered top pill handle (leaves app top-left / top-right corners tappable)
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -302,14 +338,13 @@ fun StageWindowCard(
                 )
             }
 
-            // Expandable minimal action bar under the pill
             AnimatedVisibility(
                 visible = showMainActions,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 28.dp)
+                    .padding(top = 26.dp)
             ) {
                 Row(
                     modifier = Modifier
@@ -372,7 +407,7 @@ fun StageWindowCard(
                 }
             }
 
-            // Subtle bottom-right curved corner handle (matching reference screenshot)
+            // Subtle bottom-right curved corner handle
             Canvas(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -390,34 +425,90 @@ fun StageWindowCard(
                 )
             }
         } else {
-            // Side card gesture overlay: Tap -> Swap with MAIN, Swipe Left -> Remove
+            // Side card gesture overlay: Tap -> Swap with MAIN, Swipe outward -> Remove
+            val dragModifier = when (railPosition) {
+                RailPosition.LEFT -> Modifier.pointerInput(window.id, railPosition) {
+                    detectHorizontalDragGestures(
+                        onDragEnd = {
+                            if (swipeOffsetX < -90f) {
+                                swipeOffsetX = 0f
+                                onRemove()
+                            } else {
+                                swipeOffsetX = 0f
+                            }
+                        },
+                        onDragCancel = { swipeOffsetX = 0f },
+                        onHorizontalDrag = { change, dragAmount ->
+                            change.consume()
+                            swipeOffsetX = (swipeOffsetX + dragAmount).coerceIn(-220f, 16f)
+                        }
+                    )
+                }
+
+                RailPosition.RIGHT -> Modifier.pointerInput(window.id, railPosition) {
+                    detectHorizontalDragGestures(
+                        onDragEnd = {
+                            if (swipeOffsetX > 90f) {
+                                swipeOffsetX = 0f
+                                onRemove()
+                            } else {
+                                swipeOffsetX = 0f
+                            }
+                        },
+                        onDragCancel = { swipeOffsetX = 0f },
+                        onHorizontalDrag = { change, dragAmount ->
+                            change.consume()
+                            swipeOffsetX = (swipeOffsetX + dragAmount).coerceIn(-16f, 220f)
+                        }
+                    )
+                }
+
+                RailPosition.TOP -> Modifier.pointerInput(window.id, railPosition) {
+                    detectVerticalDragGestures(
+                        onDragEnd = {
+                            if (swipeOffsetY < -80f) {
+                                swipeOffsetY = 0f
+                                onRemove()
+                            } else {
+                                swipeOffsetY = 0f
+                            }
+                        },
+                        onDragCancel = { swipeOffsetY = 0f },
+                        onVerticalDrag = { change, dragAmount ->
+                            change.consume()
+                            swipeOffsetY = (swipeOffsetY + dragAmount).coerceIn(-220f, 16f)
+                        }
+                    )
+                }
+
+                RailPosition.BOTTOM -> Modifier.pointerInput(window.id, railPosition) {
+                    detectVerticalDragGestures(
+                        onDragEnd = {
+                            if (swipeOffsetY > 80f) {
+                                swipeOffsetY = 0f
+                                onRemove()
+                            } else {
+                                swipeOffsetY = 0f
+                            }
+                        },
+                        onDragCancel = { swipeOffsetY = 0f },
+                        onVerticalDrag = { change, dragAmount ->
+                            change.consume()
+                            swipeOffsetY = (swipeOffsetY + dragAmount).coerceIn(-16f, 220f)
+                        }
+                    )
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .pointerInput(window.id) {
                         detectTapGestures(onTap = { onSwapToMain() })
                     }
-                    .pointerInput(window.id) {
-                        detectHorizontalDragGestures(
-                            onDragEnd = {
-                                if (swipeOffsetX < -90f) {
-                                    swipeOffsetX = 0f
-                                    onRemove()
-                                } else {
-                                    swipeOffsetX = 0f
-                                }
-                            },
-                            onDragCancel = { swipeOffsetX = 0f },
-                            onHorizontalDrag = { change, dragAmount ->
-                                change.consume()
-                                // Allow swiping left to delete/remove
-                                swipeOffsetX = (swipeOffsetX + dragAmount).coerceIn(-220f, 16f)
-                            }
-                        )
-                    }
+                    .then(dragModifier)
             )
 
-            // Small circular app-icon badge on the bottom-left edge of the side card
             if (appIconBitmap != null) {
                 Image(
                     bitmap = appIconBitmap.asImageBitmap(),
@@ -435,27 +526,41 @@ fun StageWindowCard(
 }
 
 /**
- * Frosted glass '+' empty slot card matching the reference screenshot.
+ * Frosted glass '+' empty slot card tilted to match [railPosition].
  */
 @Composable
 fun EmptyStageSlotCard(
     rect: SlotRect,
     isMain: Boolean,
+    railPosition: RailPosition,
     enabled: Boolean,
     onClick: () -> Unit
 ) {
     val density = LocalDensity.current
     val corner = if (isMain) 26.dp else 18.dp
     val shape = RoundedCornerShape(corner)
+    val tiltY = when {
+        isMain -> 0f
+        railPosition == RailPosition.LEFT -> 22f
+        railPosition == RailPosition.RIGHT -> -22f
+        else -> 0f
+    }
+    val tiltX = when {
+        isMain -> 0f
+        railPosition == RailPosition.TOP -> -18f
+        railPosition == RailPosition.BOTTOM -> 18f
+        else -> 0f
+    }
 
     Box(
         modifier = Modifier
             .offset { IntOffset(rect.x.roundToInt(), rect.y.roundToInt()) }
-            .zIndex(if (isMain) 1f else 1f)
+            .zIndex(1f)
             .width(with(density) { rect.width.toDp() })
             .height(with(density) { rect.height.toDp() })
             .graphicsLayer {
-                rotationY = if (isMain) 0f else 22f
+                rotationY = tiltY
+                rotationX = tiltX
                 cameraDistance = 14f * density.density
             }
             .clip(shape)
@@ -476,7 +581,7 @@ fun EmptyStageSlotCard(
             imageVector = Icons.Default.Add,
             contentDescription = "Add app",
             tint = if (enabled) Color(0xF0FFFFFF) else Color(0x66FFFFFF),
-            modifier = Modifier.size(if (isMain) 44.dp else 30.dp)
+            modifier = Modifier.size(if (isMain) 44.dp else 28.dp)
         )
     }
 }
