@@ -38,6 +38,9 @@ interface IDisplayDaemon {
     /** Injects a KeyEvent (e.g. Back) mapped to [displayId]. */
     boolean injectKey(int displayId, in KeyEvent event);
 
+    /** Marks active packages as 'active' standby bucket and trims cached background processes. */
+    void boostSession(in String[] packages);
+
     /** Returns the UID this daemon runs under (2000 for shell via Shizuku). */
     int getUid();
 

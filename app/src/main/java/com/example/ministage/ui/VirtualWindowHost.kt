@@ -7,6 +7,7 @@ import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.Drawable
 import android.os.Build
+import android.os.Process
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -99,7 +100,7 @@ fun StageWindowCard(
     window: MiniWindowState,
     targetRect: SlotRect,
     railPosition: RailPosition,
-    imeShiftY: Float,
+    imeShiftYProvider: () -> Float,
     daemon: IDisplayDaemon?,
     onSwapToMain: () -> Unit,
     onRemove: () -> Unit,
@@ -113,9 +114,19 @@ fun StageWindowCard(
     var swipeOffsetX by remember(window.id) { mutableFloatStateOf(0f) }
     var swipeOffsetY by remember(window.id) { mutableFloatStateOf(0f) }
 
-    // Dedicated single-thread FIFO executor so Binder IPC never stalls Compose frames
-    // while strictly preserving MotionEvent order (DOWN -> MOVE -> UP).
-    val inputExecutor = remember(window.id) { Executors.newSingleThreadExecutor() }
+    // Dedicated single-thread FIFO executor at URGENT_DISPLAY priority so Binder IPC
+    // never stalls Compose frames and MotionEvents arrive in strict order without jitter.
+    val inputExecutor = remember(window.id) {
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread {
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
+                runnable.run()
+            }.apply {
+                name = "MiniStage-Input-${window.label}"
+                isDaemon = true
+            }
+        }
+    }
     val touchMatrix = remember(window.id) { Matrix() }
 
     val targetTiltY = when {
@@ -132,14 +143,11 @@ fun StageWindowCard(
     }
 
     // Smooth slot transition animations.
-    // Note: swipe offsets are applied directly inside offset{} so swipes track 1:1 with zero lag.
-    val animSpec = tween<Float>(durationMillis = 260, easing = FastOutSlowInEasing)
+    // Note: swipe offsets & IME shift are read directly inside offset{} so both
+    // side swipes and keyboard opening track 1:1 with zero animation lag or recomposition.
+    val animSpec = tween<Float>(durationMillis = 240, easing = FastOutSlowInEasing)
     val animX by animateFloatAsState(targetRect.x, animSpec, label = "winX")
-    val animY by animateFloatAsState(
-        targetValue = if (isMain) targetRect.y + imeShiftY else targetRect.y,
-        animationSpec = animSpec,
-        label = "winY"
-    )
+    val animY by animateFloatAsState(targetRect.y, animSpec, label = "winY")
     val animW by animateFloatAsState(targetRect.width, animSpec, label = "winW")
     val animH by animateFloatAsState(targetRect.height, animSpec, label = "winH")
     val animTiltY by animateFloatAsState(targetTiltY, animSpec, label = "winTiltY")
@@ -175,9 +183,10 @@ fun StageWindowCard(
     Box(
         modifier = Modifier
             .offset {
+                val imeY = if (isMain) imeShiftYProvider() else 0f
                 IntOffset(
                     (animX + swipeOffsetX).roundToInt(),
-                    (animY + swipeOffsetY).roundToInt()
+                    (animY + imeY + swipeOffsetY).roundToInt()
                 )
             }
             .zIndex(if (isMain) 10f else 2f)
@@ -265,6 +274,7 @@ fun StageWindowCard(
                         when (event.actionMasked) {
                             MotionEvent.ACTION_DOWN -> {
                                 v.parent?.requestDisallowInterceptTouchEvent(true)
+                                if (showMainActions) showMainActions = false
                                 // Unbuffered dispatch avoids vsync batching so Chrome micro-swipes register cleanly.
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                     v.requestUnbufferedDispatch(event)

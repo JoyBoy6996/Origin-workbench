@@ -14,6 +14,7 @@ import android.view.MotionEvent
 import android.view.Surface
 import java.lang.reflect.Method
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import kotlin.system.exitProcess
 
 /**
@@ -26,6 +27,7 @@ import kotlin.system.exitProcess
 class DisplayDaemonService : IDisplayDaemon.Stub() {
 
     private val displays = ConcurrentHashMap<Int, VirtualDisplay>()
+    private val boostExecutor = Executors.newSingleThreadExecutor()
 
     private val displayManager: DisplayManager? by lazy {
         val sysCtx = getSystemContext() ?: return@lazy null
@@ -154,15 +156,9 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
                 copy.source = InputDevice.SOURCE_TOUCHSCREEN
             }
             setDisplayId(copy, displayId)
-            // Use WAIT_FOR_RESULT (1) on DOWN/UP/CANCEL so strict gesture detectors like Chrome
-            // never drop a tap or receive MOVE out of order, and ASYNC (0) on MOVE for smoothness.
-            val mode = when (copy.actionMasked) {
-                MotionEvent.ACTION_DOWN,
-                MotionEvent.ACTION_UP,
-                MotionEvent.ACTION_CANCEL -> INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT
-                else -> INJECT_INPUT_EVENT_MODE_ASYNC
-            }
-            injectInputEvent(copy, mode)
+            // Always use ASYNC (0) so heavy renderers like Chrome never block the input queue
+            // on ACTION_DOWN while high-rate ACTION_MOVE events are arriving.
+            injectInputEvent(copy, INJECT_INPUT_EVENT_MODE_ASYNC)
         } catch (t: Throwable) {
             if (event.actionMasked != MotionEvent.ACTION_MOVE) {
                 Log.w(TAG, "injectMotion($displayId, action=${event.actionMasked}) failed: ${t.message}")
@@ -184,9 +180,26 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
         }
     }
 
+    override fun boostSession(packages: Array<out String>?) {
+        val pkgs = packages?.filter { it.isNotBlank() }?.distinct().orEmpty()
+        if (boostExecutor.isShutdown) return
+        boostExecutor.execute {
+            runCatching {
+                // Evict only cached/empty background processes to free RAM on 8 GB devices.
+                ProcessBuilder("am", "kill-all").start().waitFor()
+                for (pkg in pkgs) {
+                    ProcessBuilder("am", "set-standby-bucket", pkg, "active").start().waitFor()
+                }
+            }.onFailure {
+                Log.w(TAG, "boostSession failed: ${it.message}")
+            }
+        }
+    }
+
     override fun getUid(): Int = Process.myUid()
 
     override fun destroy() {
+        boostExecutor.shutdownNow()
         displays.values.forEach { vd -> runCatching { vd.release() } }
         displays.clear()
         exitProcess(0)

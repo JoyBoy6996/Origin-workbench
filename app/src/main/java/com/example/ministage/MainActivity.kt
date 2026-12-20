@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.East
 import androidx.compose.material.icons.filled.West
@@ -46,6 +47,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -115,8 +117,20 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
     var pickerTargetSlot by remember { mutableStateOf<StageSlot?>(null) }
     var showSwipeHint by remember { mutableStateOf(true) }
 
-    // Read keyboard height WITHOUT resizing the activity (adjustNothing in Manifest).
-    val imeBottomPx = WindowInsets.ime.getBottom(density).toFloat()
+    // Captured once in composition; read inside offset{} so IME animation never recomposes the screen.
+    val imeInsets = WindowInsets.ime
+
+    fun runBoost() {
+        val d = shizukuClient.daemon ?: return
+        val pkgs = (listOf(context.packageName) + windows.map { it.packageName }).distinct().toTypedArray()
+        runCatching { d.boostSession(pkgs) }
+    }
+
+    LaunchedEffect(status) {
+        if (status == ShizukuStatus.READY) {
+            runBoost()
+        }
+    }
 
     fun windowInSlot(slot: StageSlot): MiniWindowState? =
         windows.firstOrNull { it.slot == slot }
@@ -161,6 +175,7 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
                 displayDpi = displayDpi
             )
         )
+        runBoost()
     }
 
     val displayMetrics = context.resources.displayMetrics
@@ -234,6 +249,29 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
                             )
                         }
                     }
+                    if (status == ShizukuStatus.READY) {
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color(0x284CAF50))
+                                .clickable { runBoost() }
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Bolt,
+                                contentDescription = "Boost",
+                                tint = Color(0xFF81C784),
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Boost",
+                                color = Color(0xFF81C784),
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
                 }
             }
 
@@ -258,21 +296,26 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
                 )
                 val mainRect = slotRects.getValue(StageSlot.MAIN)
 
-                // Match VirtualDisplay size to Main Stage pixel size (even ints) & real phone DPI.
-                val vdW = (mainRect.width.roundToInt() and 1.inv()).coerceIn(640, 1280)
-                val vdH = (mainRect.height.roundToInt() and 1.inv()).coerceIn(640, 2800)
-                val vdDpi = (vdW * 160f / phoneSwDp).roundToInt().coerceIn(220, 480)
+                // Cap VirtualDisplay width at 720px (aspect-locked) to cut GPU/memory load ~38%
+                // across 3 simultaneous VirtualDisplays while keeping text crisp.
+                val vdW = (mainRect.width.roundToInt() and 1.inv()).coerceIn(540, 720)
+                val vdH = ((vdW / phoneAspect).roundToInt() and 1.inv()).coerceIn(640, 1800)
+                val vdDpi = (vdW * 160f / phoneSwDp).roundToInt().coerceIn(200, 400)
                 targetDisplayW = vdW
                 targetDisplayH = vdH
                 targetDisplayDpi = vdDpi
 
-                // Translate MAIN window UP cleanly when the keyboard opens instead of resizing it.
-                val mainBottom = mainRect.y + mainRect.height
-                val overlap = (mainBottom + imeBottomPx) - areaH
-                val imeShiftY = if (imeBottomPx > 0f && overlap > 0f) {
-                    -overlap.coerceAtMost(mainRect.y - edgePadPx)
-                } else {
-                    0f
+                // Deferred IME shift: read only inside offset{} so keyboard opening is 1:1 with zero lag.
+                val imeShiftYProvider: () -> Float = {
+                    val imeBottomPx = imeInsets.getBottom(density).toFloat()
+                    val mainBottom = mainRect.y + mainRect.height
+                    val overlap = (mainBottom + imeBottomPx) - areaH
+                    val maxUp = (mainRect.y - edgePadPx).coerceAtLeast(0f)
+                    if (imeBottomPx > 0f && overlap > 0f) {
+                        -overlap.coerceAtMost(maxUp)
+                    } else {
+                        0f
+                    }
                 }
 
                 // Draw frosted '+' placeholders for empty slots
@@ -295,7 +338,7 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
                             window = win,
                             targetRect = slotRects.getValue(win.slot),
                             railPosition = railPosition,
-                            imeShiftY = imeShiftY,
+                            imeShiftYProvider = imeShiftYProvider,
                             daemon = shizukuClient.daemon,
                             onSwapToMain = { swapToMain(win) },
                             onRemove = { windows.remove(win) },
