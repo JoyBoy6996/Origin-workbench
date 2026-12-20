@@ -306,7 +306,7 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
 
                 // One-time dismissible swipe hint matching current rail direction
                 val hasSideWindow = windows.any { it.slot.isSide }
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = showSwipeHint && hasSideWindow,
                     enter = fadeIn(),
                     exit = fadeOut(),
