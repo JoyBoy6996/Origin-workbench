@@ -252,6 +252,22 @@ fun VirtualWindowHost(
                     }
                 )
 
+                if (window.displayId < 0) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xCC16181D)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (daemon == null) "Waiting for Shizuku daemon..." else "Starting display...",
+                            color = Color(0xFFB0B8C8),
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+
                 // Corner resize handle (resizes Compose frame live; keeps VirtualDisplay resize optional)
                 ComposeSurface(
                     color = Color(0x99232834),

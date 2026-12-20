@@ -27,8 +27,17 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
     private val displays = ConcurrentHashMap<Int, VirtualDisplay>()
 
     private val displayManager: DisplayManager? by lazy {
-        val ctx = getSystemContext()
-        ctx?.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val sysCtx = getSystemContext() ?: return@lazy null
+        // DisplayDaemonService runs as UID 2000 (com.android.shell).
+        // Android enforces that createVirtualDisplay's packageName matches the calling UID,
+        // so we must obtain DisplayManager from the "com.android.shell" package context
+        // instead of the system context ("android").
+        val shellCtx = runCatching {
+            sysCtx.createPackageContext(SHELL_PACKAGE, Context.CONTEXT_IGNORE_SECURITY)
+        }.onFailure {
+            Log.w(TAG, "createPackageContext($SHELL_PACKAGE) failed: ${it.message}")
+        }.getOrElse { sysCtx }
+        shellCtx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
     }
 
     override fun createVirtualDisplay(
@@ -223,6 +232,7 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
 
     companion object {
         private const val TAG = "MiniStageDaemon"
+        private const val SHELL_PACKAGE = "com.android.shell"
 
         // Hidden DisplayManager VirtualDisplay flags
         private const val FLAG_SUPPORTS_TOUCH = 1 shl 6
