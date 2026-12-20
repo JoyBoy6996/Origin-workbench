@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.os.Build
+import android.os.IBinder
 import android.os.Process
 import android.util.Log
 import android.view.InputDevice
@@ -19,18 +21,23 @@ import kotlin.system.exitProcess
 /**
  * Runs inside Shizuku's UID 2000 (shell) process via Shizuku.bindUserService().
  *
- * Each mini-window runs FULLSCREEN inside its own VirtualDisplay, bypassing OEM
- * freeform and RAM-gated multitasking restrictions.
+ * Adapts VirtualDisplay flags, launch mode, IME display policy, and input injection
+ * automatically based on [RomCompat.romFamily].
  */
 class DisplayDaemonService : IDisplayDaemon.Stub() {
 
     private val displays = ConcurrentHashMap<Int, VirtualDisplay>()
     private val boostExecutor = Executors.newSingleThreadExecutor()
 
+    @Volatile
+    private var activeFlagTierName: String = "none"
+
+    @Volatile
+    private var lastErrorMessage: String = ""
+
     private val displayManager: DisplayManager? by lazy {
         val sysCtx = getSystemContext() ?: return@lazy null
-        // DisplayDaemonService runs as UID 2000 (com.android.shell).
-        // Android enforces that createVirtualDisplay's packageName matches the calling UID.
+        // UID 2000 (com.android.shell) must pass its own package context for VirtualDisplay.
         val shellCtx = runCatching {
             sysCtx.createPackageContext(SHELL_PACKAGE, Context.CONTEXT_IGNORE_SECURITY)
         }.onFailure {
@@ -47,33 +54,32 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
         surface: Surface?
     ): Int {
         val dm = displayManager ?: run {
-            Log.e(TAG, "DisplayManager unavailable")
+            lastErrorMessage = "DisplayManager unavailable"
+            Log.e(TAG, lastErrorMessage)
             return -1
         }
         val safeW = width.coerceIn(320, 4096)
         val safeH = height.coerceIn(320, 4096)
         val safeDpi = densityDpi.coerceIn(120, 640)
 
-        val trustedFlags =
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                FLAG_SUPPORTS_TOUCH or
-                FLAG_ROTATES_WITH_CONTENT or
-                FLAG_DESTROY_CONTENT_ON_REMOVAL or
-                FLAG_TRUSTED or
-                FLAG_OWN_DISPLAY_GROUP
-
-        val fallbackFlags =
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
-
-        val vd = tryCreateDisplay(dm, name, safeW, safeH, safeDpi, surface, trustedFlags)
-            ?: tryCreateDisplay(dm, name, safeW, safeH, safeDpi, surface, fallbackFlags)
-            ?: return -1
+        var created: VirtualDisplay? = null
+        for (tier in RomCompat.flagTiersForRom()) {
+            val vd = tryCreateDisplay(dm, name, safeW, safeH, safeDpi, surface, tier.flags)
+            if (vd != null) {
+                created = vd
+                activeFlagTierName = tier.name
+                break
+            }
+        }
+        val vd = created ?: run {
+            lastErrorMessage = "All VirtualDisplay flag tiers failed on ${RomCompat.romFamily.displayName}"
+            return -1
+        }
 
         val id = vd.display.displayId
         displays[id] = vd
-        Log.i(TAG, "Created VirtualDisplay id=$id (${safeW}x${safeH}@${safeDpi})")
+        applyFallbackImePolicy(id)
+        Log.i(TAG, "Created VirtualDisplay id=$id (${safeW}x${safeH}@${safeDpi}) tier=$activeFlagTierName rom=${RomCompat.romFamily}")
         return id
     }
 
@@ -88,8 +94,33 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
     ): VirtualDisplay? = runCatching {
         dm.createVirtualDisplay(name, width, height, dpi, surface, flags)
     }.onFailure {
-        Log.w(TAG, "createVirtualDisplay failed with flags=0x${flags.toString(16)}: ${it.message}")
+        Log.w(TAG, "createVirtualDisplay failed flags=0x${flags.toString(16)}: ${it.message}")
     }.getOrNull()
+
+    /**
+     * Ensures soft keyboards open on the main screen (display 0) rather than
+     * shrinking inside the VirtualDisplay on One UI / ColorOS / HyperOS.
+     */
+    private fun applyFallbackImePolicy(displayId: Int) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val appliedViaBinder = runCatching {
+            val sm = Class.forName("android.os.ServiceManager")
+            val binder = sm.getMethod("getService", String::class.java).invoke(null, "window") as? IBinder
+                ?: return@runCatching false
+            val stub = Class.forName("android.view.IWindowManager\$Stub")
+            val wm = stub.getMethod("asInterface", IBinder::class.java).invoke(null, binder) ?: return@runCatching false
+            // DISPLAY_IME_POLICY_FALLBACK_DISPLAY = 1
+            wm.javaClass.getMethod("setDisplayImePolicy", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                .invoke(wm, displayId, DISPLAY_IME_POLICY_FALLBACK_DISPLAY)
+            true
+        }.getOrDefault(false)
+
+        if (!appliedViaBinder) {
+            runCatching {
+                ProcessBuilder("wm", "set-ime-policy", displayId.toString(), "1").start().waitFor()
+            }
+        }
+    }
 
     override fun resizeVirtualDisplay(displayId: Int, width: Int, height: Int, densityDpi: Int) {
         val vd = displays[displayId] ?: return
@@ -125,20 +156,33 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
             Log.w(TAG, "launchOnDisplay: unknown displayId=$displayId")
             return false
         }
+        // Primary: fullscreen inside the VirtualDisplay.
+        if (runAmStart(displayId, componentName, useWindowingMode = true)) {
+            return true
+        }
+        // Fallback for ROMs (e.g. certain ColorOS/HyperOS/One UI builds) that reject --windowingMode 1.
+        Log.w(TAG, "Retrying launchOnDisplay without --windowingMode for $componentName")
+        return runAmStart(displayId, componentName, useWindowingMode = false)
+    }
+
+    private fun runAmStart(displayId: Int, componentName: String, useWindowingMode: Boolean): Boolean {
         return runCatching {
-            val process = ProcessBuilder(
+            val args = mutableListOf(
                 "am", "start",
-                "--display", displayId.toString(),
-                "--windowingMode", "1",
-                "--activity-reorder-to-front",
-                "-n", componentName
-            ).redirectErrorStream(true).start()
+                "--display", displayId.toString()
+            )
+            if (useWindowingMode) {
+                args.add("--windowingMode")
+                args.add("1")
+            }
+            args.addAll(listOf("--activity-reorder-to-front", "-n", componentName))
+            val process = ProcessBuilder(args).redirectErrorStream(true).start()
             val out = process.inputStream.bufferedReader().readText()
             val exit = process.waitFor()
-            Log.i(TAG, "launchOnDisplay($displayId, $componentName) exit=$exit out=$out")
-            exit == 0
+            Log.i(TAG, "launchOnDisplay($displayId, $componentName, winMode=$useWindowingMode) exit=$exit out=$out")
+            exit == 0 && !out.contains("Error:", ignoreCase = true)
         }.onFailure {
-            Log.e(TAG, "launchOnDisplay failed", it)
+            Log.e(TAG, "runAmStart failed", it)
         }.getOrDefault(false)
     }
 
@@ -149,10 +193,18 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
                 copy.source = InputDevice.SOURCE_TOUCHSCREEN
             }
             setDisplayId(copy, displayId)
-            injectInputEvent(copy, INJECT_INPUT_EVENT_MODE_ASYNC)
+            val ok = injectInputEvent(copy, INJECT_INPUT_EVENT_MODE_ASYNC)
+            if (ok && lastErrorMessage.isNotEmpty()) {
+                lastErrorMessage = ""
+            }
+            ok
         } catch (t: Throwable) {
+            val cause = (t.cause ?: t)
+            if (cause is SecurityException) {
+                lastErrorMessage = RomCompat.touchPermissionHint()
+            }
             if (event.actionMasked != MotionEvent.ACTION_MOVE) {
-                Log.w(TAG, "injectMotion($displayId, action=${event.actionMasked}) failed: ${t.message}")
+                Log.w(TAG, "injectMotion($displayId, action=${event.actionMasked}) failed: ${cause.message}")
             }
             false
         } finally {
@@ -175,16 +227,29 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
         val pkgs = packages?.filter { it.isNotBlank() }?.distinct().orEmpty()
         if (boostExecutor.isShutdown) return
         boostExecutor.execute {
-            runCatching {
-                ProcessBuilder("am", "kill-all").start().waitFor()
-                for (pkg in pkgs) {
+            runCatching { ProcessBuilder("am", "kill-all").start().waitFor() }
+            for (pkg in pkgs) {
+                runCatching {
                     ProcessBuilder("am", "set-standby-bucket", pkg, "active").start().waitFor()
                 }
-            }.onFailure {
-                Log.w(TAG, "boostSession failed: ${it.message}")
             }
         }
     }
+
+    override fun getDiagnostics(): String {
+        return buildString {
+            appendLine("ROM: ${RomCompat.romFamily.displayName}")
+            appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT})")
+            appendLine("Daemon UID: ${Process.myUid()}")
+            appendLine("Display Flag Tier: $activeFlagTierName")
+            appendLine("Active VirtualDisplays: ${displays.keys.sorted()}")
+            if (lastErrorMessage.isNotEmpty()) {
+                appendLine("Last Error: $lastErrorMessage")
+            }
+        }.trim()
+    }
+
+    override fun getLastError(): String = lastErrorMessage
 
     override fun getUid(): Int = Process.myUid()
 
@@ -242,13 +307,7 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
     companion object {
         private const val TAG = "WorkbenchDaemon"
         private const val SHELL_PACKAGE = "com.android.shell"
-
-        private const val FLAG_SUPPORTS_TOUCH = 1 shl 6
-        private const val FLAG_ROTATES_WITH_CONTENT = 1 shl 7
-        private const val FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
-        private const val FLAG_TRUSTED = 1 shl 10
-        private const val FLAG_OWN_DISPLAY_GROUP = 1 shl 11
-
+        private const val DISPLAY_IME_POLICY_FALLBACK_DISPLAY = 1
         private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
     }
 }

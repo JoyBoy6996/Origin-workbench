@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.East
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
@@ -133,6 +134,8 @@ private fun WorkbenchScreen(
     var railPosition by remember { mutableStateOf(RailPosition.LEFT) }
     var pickerTargetSlot by remember { mutableStateOf<StageSlot?>(null) }
     var showSwipeHint by remember { mutableStateOf(true) }
+    var diagnosticsText by remember { mutableStateOf<String?>(null) }
+    var romErrorBanner by remember { mutableStateOf("") }
 
     val imeInsets = WindowInsets.ime
 
@@ -150,6 +153,15 @@ private fun WorkbenchScreen(
     LaunchedEffect(status) {
         if (status == ShizukuStatus.READY) {
             runBoost()
+        }
+    }
+
+    LaunchedEffect(status, windows.size) {
+        if (status == ShizukuStatus.READY && windows.isNotEmpty()) {
+            kotlinx.coroutines.delay(1200)
+            romErrorBanner = runCatching { shizukuClient.daemon?.lastError.orEmpty() }.getOrDefault("")
+        } else if (windows.isEmpty()) {
+            romErrorBanner = ""
         }
     }
 
@@ -201,8 +213,9 @@ private fun WorkbenchScreen(
 
     val displayMetrics = context.resources.displayMetrics
     val phoneSwDp = context.resources.configuration.smallestScreenWidthDp.coerceAtLeast(360)
+    // Support phones, foldables, tablets, and landscape cleanly.
     val phoneAspect = (displayMetrics.widthPixels.toFloat() / displayMetrics.heightPixels.toFloat())
-        .coerceIn(0.40f, 0.70f)
+        .coerceIn(0.35f, 1.85f)
     var targetDisplayW by remember { mutableStateOf(720) }
     var targetDisplayH by remember { mutableStateOf((720f / phoneAspect).roundToInt()) }
     var targetDisplayDpi by remember { mutableStateOf((720f * 160f / phoneSwDp).roundToInt().coerceIn(200, 400)) }
@@ -290,6 +303,21 @@ private fun WorkbenchScreen(
                                 text = "Boost",
                                 color = Color(0xFF81C784),
                                 style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                diagnosticsText = runCatching {
+                                    shizukuClient.daemon?.diagnostics
+                                }.getOrNull() ?: "Daemon not connected"
+                            },
+                            modifier = Modifier.size(26.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Info,
+                                contentDescription = "ROM Diagnostics",
+                                tint = Color(0xFFB0B8C8),
+                                modifier = Modifier.size(15.dp)
                             )
                         }
                     }
@@ -405,6 +433,40 @@ private fun WorkbenchScreen(
                     }
                 }
 
+                if (romErrorBanner.isNotEmpty()) {
+                    Surface(
+                        color = Color(0xEB2B1D1D),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 8.dp, start = 16.dp, end = 16.dp)
+                            .zIndex(29f)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = romErrorBanner,
+                                color = Color(0xFFFFAB91),
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { romErrorBanner = "" },
+                                modifier = Modifier.size(26.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Dismiss",
+                                    tint = Color(0xFFFFAB91),
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
                 if (status != ShizukuStatus.READY) {
                     Surface(
                         color = Color(0xE61F2430),
@@ -437,6 +499,17 @@ private fun WorkbenchScreen(
                 }
             }
         }
+    }
+
+    diagnosticsText?.let { info ->
+        AlertDialog(
+            onDismissRequest = { diagnosticsText = null },
+            title = { Text("ROM Compatibility") },
+            text = { Text(info, style = MaterialTheme.typography.bodySmall) },
+            confirmButton = {
+                TextButton(onClick = { diagnosticsText = null }) { Text("Close") }
+            }
+        )
     }
 
     pickerTargetSlot?.let { targetSlot ->

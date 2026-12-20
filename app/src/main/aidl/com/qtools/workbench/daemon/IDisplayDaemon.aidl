@@ -38,6 +38,12 @@ interface IDisplayDaemon {
     /** Marks active packages as 'active' standby bucket and trims cached background processes. */
     void boostSession(in String[] packages);
 
+    /** Returns a human-readable ROM/flag diagnostic summary. */
+    String getDiagnostics();
+
+    /** Returns the latest permission/launch error message if any, or empty string. */
+    String getLastError();
+
     /** Returns the UID this daemon runs under (2000 for shell via Shizuku). */
     int getUid();
 
