@@ -7,10 +7,12 @@ import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.Drawable
 import android.os.SystemClock
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
+import java.util.concurrent.Executors
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -106,19 +108,21 @@ fun StageWindowCard(
     var showMainActions by remember(window.id) { mutableStateOf(false) }
     var swipeOffsetX by remember(window.id) { mutableFloatStateOf(0f) }
 
-    // Smooth slot transition animations (Main <-> Side Rail)
-    val animSpec = tween<Float>(durationMillis = 280, easing = FastOutSlowInEasing)
-    val animX by animateFloatAsState(targetRect.x + swipeOffsetX, animSpec, label = "winX")
+    // Dedicated single-thread FIFO executor so Binder IPC never stalls the UI thread
+    // while strictly preserving MotionEvent order (DOWN -> MOVE -> UP).
+    val inputExecutor = remember(window.id) { Executors.newSingleThreadExecutor() }
+    val touchMatrix = remember(window.id) { Matrix() }
+
+    // Smooth slot transition animations (Main <-> Side Rail).
+    // Note: swipeOffsetX is applied directly in offset{} below so side-card swipes
+    // track the finger 1:1 with zero animation lag.
+    val animSpec = tween<Float>(durationMillis = 260, easing = FastOutSlowInEasing)
+    val animX by animateFloatAsState(targetRect.x, animSpec, label = "winX")
     val animY by animateFloatAsState(targetRect.y, animSpec, label = "winY")
     val animW by animateFloatAsState(targetRect.width, animSpec, label = "winW")
     val animH by animateFloatAsState(targetRect.height, animSpec, label = "winH")
     val animTilt by animateFloatAsState(if (isMain) 0f else 22f, animSpec, label = "winTilt")
     val animCorner by animateFloatAsState(if (isMain) 26f else 18f, animSpec, label = "winCorner")
-    val animAlpha by animateFloatAsState(
-        targetValue = (1f + (swipeOffsetX / 260f)).coerceIn(0.25f, 1f),
-        animationSpec = tween(durationMillis = 60),
-        label = "winAlpha"
-    )
 
     // Load small app icon badge for side cards
     val appIconBitmap = remember(window.packageName) {
@@ -128,9 +132,10 @@ fun StageWindowCard(
         }.getOrNull()
     }
 
-    // Release the backing VirtualDisplay only when this window is truly removed.
+    // Release the backing VirtualDisplay and input executor only when this window is truly removed.
     DisposableEffect(window.id, daemon) {
         onDispose {
+            inputExecutor.shutdownNow()
             if (window.displayId >= 0) {
                 runCatching { daemon?.releaseVirtualDisplay(window.displayId) }
                 window.displayId = -1
@@ -144,14 +149,14 @@ fun StageWindowCard(
 
     Box(
         modifier = Modifier
-            .offset { IntOffset(animX.roundToInt(), animY.roundToInt()) }
+            .offset { IntOffset((animX + swipeOffsetX).roundToInt(), animY.roundToInt()) }
             .zIndex(if (isMain) 10f else 2f)
             .width(with(density) { animW.toDp() })
             .height(with(density) { animH.toDp() })
             .graphicsLayer {
                 rotationY = animTilt
                 cameraDistance = 14f * density.density
-                alpha = animAlpha
+                alpha = (1f + (swipeOffsetX / 260f)).coerceIn(0.25f, 1f)
             }
             .shadow(if (isMain) 22.dp else 10.dp, shape)
             .clip(shape)
@@ -226,14 +231,37 @@ fun StageWindowCard(
                         if (id < 0 || v.width <= 0 || v.height <= 0) {
                             return@setOnTouchListener false
                         }
+                        when (event.actionMasked) {
+                            MotionEvent.ACTION_DOWN -> v.parent?.requestDisallowInterceptTouchEvent(true)
+                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                                v.parent?.requestDisallowInterceptTouchEvent(false)
+                        }
                         val scaleX = window.displayWidth.toFloat() / v.width.toFloat()
                         val scaleY = window.displayHeight.toFloat() / v.height.toFloat()
                         val mapped = MotionEvent.obtain(event)
-                        val matrix = Matrix().apply { setScale(scaleX, scaleY) }
-                        mapped.transform(matrix)
-                        val ok = runCatching { d.injectMotion(id, mapped) }.getOrDefault(false)
-                        mapped.recycle()
-                        ok
+                        touchMatrix.setScale(scaleX, scaleY)
+                        mapped.transform(touchMatrix)
+                        if (mapped.source == InputDevice.SOURCE_UNKNOWN) {
+                            mapped.source = InputDevice.SOURCE_TOUCHSCREEN
+                        }
+                        // Dispatch off the UI thread so high-rate swipes never stall Compose frames.
+                        if (!inputExecutor.isShutdown) {
+                            try {
+                                inputExecutor.execute {
+                                    try {
+                                        d.injectMotion(id, mapped)
+                                    } catch (_: Throwable) {
+                                    } finally {
+                                        mapped.recycle()
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                                mapped.recycle()
+                            }
+                        } else {
+                            mapped.recycle()
+                        }
+                        true
                     }
                 }
             }
@@ -256,12 +284,12 @@ fun StageWindowCard(
         }
 
         if (isMain) {
-            // Minimal centered top pill handle (matching reference screenshot)
+            // Minimal centered top pill handle (compact hit width so app top corners stay tappable)
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .height(28.dp)
+                    .width(96.dp)
+                    .height(24.dp)
                     .clickable { showMainActions = !showMainActions },
                 contentAlignment = Alignment.Center
             ) {

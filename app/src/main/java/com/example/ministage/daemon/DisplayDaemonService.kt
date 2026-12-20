@@ -7,6 +7,7 @@ import android.hardware.display.VirtualDisplay
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import android.view.InputDevice
 import android.view.InputEvent
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -147,17 +148,17 @@ class DisplayDaemonService : IDisplayDaemon.Stub() {
     }
 
     override fun injectMotion(displayId: Int, event: MotionEvent): Boolean {
-        val now = SystemClock.uptimeMillis()
         val copy = MotionEvent.obtain(event)
         return try {
-            setDisplayId(copy, displayId)
-            // Keep original relative event times when valid; otherwise clamp to now.
-            if (copy.eventTime <= 0L) {
-                copy.eventTime
+            if (copy.source == InputDevice.SOURCE_UNKNOWN) {
+                copy.source = InputDevice.SOURCE_TOUCHSCREEN
             }
+            setDisplayId(copy, displayId)
             injectInputEvent(copy, INJECT_INPUT_EVENT_MODE_ASYNC)
         } catch (t: Throwable) {
-            Log.w(TAG, "injectMotion($displayId, @$now) failed: ${t.message}")
+            if (event.actionMasked != MotionEvent.ACTION_MOVE) {
+                Log.w(TAG, "injectMotion($displayId, action=${event.actionMasked}) failed: ${t.message}")
+            }
             false
         } finally {
             copy.recycle()
