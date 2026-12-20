@@ -123,7 +123,13 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
         }
     }
 
-    fun openAppInSlot(shortcut: AppShortcut, slot: StageSlot) {
+    fun openAppInSlot(
+        shortcut: AppShortcut,
+        slot: StageSlot,
+        displayWidth: Int,
+        displayHeight: Int,
+        displayDpi: Int
+    ) {
         val existing = windows.firstOrNull { it.componentName == shortcut.componentName }
         if (existing != null) {
             if (existing.slot != slot) {
@@ -142,10 +148,22 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
                 label = shortcut.label,
                 packageName = shortcut.packageName,
                 componentName = shortcut.componentName,
-                initialSlot = slot
+                initialSlot = slot,
+                displayWidth = displayWidth,
+                displayHeight = displayHeight,
+                displayDpi = displayDpi
             )
         )
     }
+
+    // Track current VirtualDisplay specs computed from the real workspace size & phone DPI
+    val displayMetrics = context.resources.displayMetrics
+    val phoneSwDp = context.resources.configuration.smallestScreenWidthDp.coerceAtLeast(360)
+    val phoneAspect = (displayMetrics.widthPixels.toFloat() / displayMetrics.heightPixels.toFloat())
+        .coerceIn(0.40f, 0.70f)
+    var targetDisplayW by remember { mutableStateOf(900) }
+    var targetDisplayH by remember { mutableStateOf((900f / phoneAspect).roundToInt()) }
+    var targetDisplayDpi by remember { mutableStateOf((900f * 160f / phoneSwDp).roundToInt().coerceIn(240, 480)) }
 
     // Dark frosted gradient backdrop matching the reference Stage aesthetic
     Box(
@@ -168,17 +186,44 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
             val areaH = with(density) { maxHeight.toPx() }
             val gapPx = with(density) { 16.dp.toPx() }
 
-            // Geometry matching the uploaded reference layout:
-            // Right MAIN stage (~72% width, ~80% height, vertically centered)
-            val mainW = areaW * 0.72f
-            val mainH = areaH * 0.80f
-            val mainX = areaW * 0.25f
+            // Geometry locked to the phone's real aspect ratio so NOTHING ever squishes.
+            // Right MAIN stage (~73% width, max 84% height, vertically centered)
+            val maxMainW = areaW * 0.73f
+            val maxMainH = areaH * 0.84f
+            val mainH: Float
+            val mainW: Float
+            if (maxMainW / phoneAspect <= maxMainH) {
+                mainW = maxMainW
+                mainH = maxMainW / phoneAspect
+            } else {
+                mainH = maxMainH
+                mainW = maxMainH * phoneAspect
+            }
+            val mainX = areaW - mainW - with(density) { 10.dp.toPx() }
             val mainY = (areaH - mainH) / 2f
 
-            // Left 2-slot angled rail (~19% width, vertically centered around screen center)
-            val sideW = areaW * 0.195f
-            val sideH = (mainH * 0.28f).coerceAtLeast(180f)
+            // Match VirtualDisplay buffer to the exact Main Stage pixel size (even integers)
+            // and scale DPI to match the phone's real smallestScreenWidthDp.
+            val vdW = (mainW.roundToInt() and 1.inv()).coerceIn(640, 1280)
+            val vdH = (mainH.roundToInt() and 1.inv()).coerceIn(640, 2800)
+            val vdDpi = (vdW * 160f / phoneSwDp).roundToInt().coerceIn(220, 480)
+            targetDisplayW = vdW
+            targetDisplayH = vdH
+            targetDisplayDpi = vdDpi
+
+            // Left 2-slot angled rail locked to the EXACT same aspect ratio (zero squish)
             val sideX = areaW * 0.025f
+            val availLeftW = (mainX - sideX - with(density) { 12.dp.toPx() }).coerceAtLeast(160f)
+            val maxSideH = ((areaH * 0.76f) - gapPx) / 2f
+            val sideW: Float
+            val sideH: Float
+            if (availLeftW / phoneAspect <= maxSideH) {
+                sideW = availLeftW
+                sideH = availLeftW / phoneAspect
+            } else {
+                sideH = maxSideH
+                sideW = maxSideH * phoneAspect
+            }
             val railTotalH = sideH * 2f + gapPx
             val railTopY = (areaH - railTotalH) / 2f
 
@@ -331,7 +376,7 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
                             FilterChip(
                                 selected = windows.any { it.componentName == shortcut.componentName },
                                 onClick = {
-                                    openAppInSlot(shortcut, targetSlot)
+                                    openAppInSlot(shortcut, targetSlot, targetDisplayW, targetDisplayH, targetDisplayDpi)
                                     pickerTargetSlot = null
                                 },
                                 label = { Text(shortcut.label) }
@@ -352,7 +397,7 @@ private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        openAppInSlot(app, targetSlot)
+                                        openAppInSlot(app, targetSlot, targetDisplayW, targetDisplayH, targetDisplayDpi)
                                         pickerTargetSlot = null
                                     }
                                     .padding(vertical = 10.dp)
