@@ -4,9 +4,13 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -15,18 +19,23 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -34,45 +43,54 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.example.ministage.daemon.ShizukuDaemonClient
 import com.example.ministage.daemon.ShizukuStatus
 import com.example.ministage.ui.AppShortcut
 import com.example.ministage.ui.DefaultShortcuts
-import com.example.ministage.ui.LayoutPreset
+import com.example.ministage.ui.EmptyStageSlotCard
 import com.example.ministage.ui.MiniWindowState
-import com.example.ministage.ui.VirtualWindowHost
+import com.example.ministage.ui.SlotRect
+import com.example.ministage.ui.StageSlot
+import com.example.ministage.ui.StageWindowCard
 import java.util.UUID
+import kotlin.math.roundToInt
 
 /**
- * Minimal Stage Manager / VirtualDisplay prototype powered by Shizuku.
+ * Origin-Workbench-style 3-slot Stage interface powered by Shizuku VirtualDisplays.
  *
- * Pre-configured with Chrome, NagramX (Telegram), and X, plus a picker for any installed app.
- * Defaults to a cap of 3 live VirtualDisplays so 8 GB RAM devices stay smooth.
+ * - Right side: 1 large interactive MAIN window
+ * - Left side: 2 angled 3D-perspective SIDE cards (tap to swap with MAIN, swipe left to remove)
+ * - Empty slots show a frosted '+' card to add any app
  */
 class MainActivity : ComponentActivity() {
 
     private lateinit var shizukuClient: ShizukuDaemonClient
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         shizukuClient = ShizukuDaemonClient(packageName)
         shizukuClient.start()
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                MiniStageScreen(shizukuClient = shizukuClient)
+                StageWorkbenchScreen(shizukuClient = shizukuClient)
             }
         }
     }
@@ -83,148 +101,187 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private const val MAX_LIVE_WINDOWS = 3
-
 @Composable
-private fun MiniStageScreen(shizukuClient: ShizukuDaemonClient) {
+private fun StageWorkbenchScreen(shizukuClient: ShizukuDaemonClient) {
     val context = LocalContext.current
     val status by shizukuClient.status.collectAsState()
     val windows = remember { mutableStateListOf<MiniWindowState>() }
-    var topZ by remember { mutableFloatStateOf(1f) }
-    var focusedId by remember { mutableStateOf<String?>(null) }
-    var showAppPicker by remember { mutableStateOf(false) }
+    var pickerTargetSlot by remember { mutableStateOf<StageSlot?>(null) }
+    var showSwipeHint by remember { mutableStateOf(true) }
 
-    fun focusWindow(w: MiniWindowState) {
-        topZ += 1f
-        w.zIndex = topZ
-        w.isParked = false
-        focusedId = w.id
-    }
+    fun windowInSlot(slot: StageSlot): MiniWindowState? =
+        windows.firstOrNull { it.slot == slot }
 
-    fun applyLayout(preset: LayoutPreset, areaW: Float, areaH: Float) {
-        val visible = windows.filterNot { it.isParked }
-        if (visible.isEmpty()) return
-        val pad = 16f
-
-        when (preset) {
-            LayoutPreset.CASCADE -> {
-                val w = (areaW * 0.62f).coerceAtLeast(320f)
-                val h = (areaH * 0.66f).coerceAtLeast(420f)
-                visible.forEachIndexed { idx, win ->
-                    win.x = pad + idx * 56f
-                    win.y = pad + idx * 72f
-                    win.widthPx = w
-                    win.heightPx = h
-                }
-            }
-
-            LayoutPreset.SIDE_BY_SIDE -> {
-                val count = visible.size
-                val colW = ((areaW - pad * (count + 1)) / count).coerceAtLeast(280f)
-                val h = (areaH - pad * 2).coerceAtLeast(400f)
-                visible.forEachIndexed { idx, win ->
-                    win.x = pad + idx * (colW + pad)
-                    win.y = pad
-                    win.widthPx = colW
-                    win.heightPx = h
-                }
-            }
-
-            LayoutPreset.GRID -> {
-                val cols = if (visible.size <= 1) 1 else 2
-                val rows = (visible.size + cols - 1) / cols
-                val cellW = ((areaW - pad * (cols + 1)) / cols).coerceAtLeast(280f)
-                val cellH = ((areaH - pad * (rows + 1)) / rows).coerceAtLeast(320f)
-                visible.forEachIndexed { idx, win ->
-                    val col = idx % cols
-                    val row = idx / cols
-                    win.x = pad + col * (cellW + pad)
-                    win.y = pad + row * (cellH + pad)
-                    win.widthPx = cellW
-                    win.heightPx = cellH
-                }
-            }
-
-            LayoutPreset.STAGE -> {
-                // Focused window on the right; other active windows stacked in a left rail.
-                val focused = visible.find { it.id == focusedId } ?: visible.last()
-                val rail = visible.filterNot { it.id == focused.id }
-                val railW = if (rail.isEmpty()) 0f else (areaW * 0.28f).coerceAtLeast(210f)
-                val mainX = if (rail.isEmpty()) pad else railW + pad * 2
-                focused.x = mainX
-                focused.y = pad
-                focused.widthPx = (areaW - mainX - pad).coerceAtLeast(320f)
-                focused.heightPx = (areaH - pad * 2).coerceAtLeast(420f)
-
-                if (rail.isNotEmpty()) {
-                    val slotH = ((areaH - pad * (rail.size + 1)) / rail.size).coerceAtLeast(220f)
-                    rail.forEachIndexed { idx, win ->
-                        win.x = pad
-                        win.y = pad + idx * (slotH + pad)
-                        win.widthPx = railW
-                        win.heightPx = slotH
-                    }
-                }
-            }
+    fun swapToMain(clicked: MiniWindowState) {
+        if (clicked.slot == StageSlot.MAIN) return
+        val clickedSlot = clicked.slot
+        val currentMain = windowInSlot(StageSlot.MAIN)
+        // Swap slot assignments in place so neither VirtualDisplay is torn down or reloaded.
+        clicked.slot = StageSlot.MAIN
+        if (currentMain != null) {
+            currentMain.slot = clickedSlot
         }
     }
 
-    fun openShortcut(shortcut: AppShortcut, areaW: Float, areaH: Float) {
-        val existing = windows.find { it.componentName == shortcut.componentName }
+    fun openAppInSlot(shortcut: AppShortcut, slot: StageSlot) {
+        val existing = windows.firstOrNull { it.componentName == shortcut.componentName }
         if (existing != null) {
-            focusWindow(existing)
+            if (existing.slot != slot) {
+                val occupant = windowInSlot(slot)
+                val oldSlot = existing.slot
+                existing.slot = slot
+                occupant?.slot = oldSlot
+            }
             return
         }
-        // Cap live windows for 8 GB RAM headroom by parking the oldest visible window.
-        val liveCount = windows.count { !it.isParked }
-        if (liveCount >= MAX_LIVE_WINDOWS) {
-            windows.firstOrNull { !it.isParked }?.isParked = true
-        }
-        val offsetIndex = windows.size % 3
-        topZ += 1f
-        val win = MiniWindowState(
-            id = UUID.randomUUID().toString(),
-            label = shortcut.label,
-            componentName = shortcut.componentName,
-            initialX = 24f + offsetIndex * 56f,
-            initialY = 24f + offsetIndex * 72f,
-            initialWidthPx = (areaW * 0.60f).coerceAtLeast(340f),
-            initialHeightPx = (areaH * 0.64f).coerceAtLeast(480f)
-        ).apply {
-            zIndex = topZ
-        }
-        windows.add(win)
-        focusedId = win.id
+        // If replacing an existing app in this slot, remove it first.
+        windowInSlot(slot)?.let { windows.remove(it) }
+        windows.add(
+            MiniWindowState(
+                id = UUID.randomUUID().toString(),
+                label = shortcut.label,
+                packageName = shortcut.packageName,
+                componentName = shortcut.componentName,
+                initialSlot = slot
+            )
+        )
     }
 
-    Column(
+    // Dark frosted gradient backdrop matching the reference Stage aesthetic
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF0E1015))
+            .background(
+                Brush.radialGradient(
+                    colors = listOf(
+                        Color(0xFF4A4E59),
+                        Color(0xFF20232B),
+                        Color(0xFF0E1015)
+                    )
+                )
+            )
             .safeDrawingPadding()
     ) {
-        // Top status & layout bar
-        Surface(color = Color(0xFF171A21), tonalElevation = 2.dp) {
-            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("MiniStage Prototype", style = MaterialTheme.typography.titleSmall, color = Color.White)
-                        Text(
-                            text = when (status) {
-                                ShizukuStatus.READY -> "Shizuku ready (UID 2000) • Live: ${windows.count { !it.isParked }}/$MAX_LIVE_WINDOWS"
-                                ShizukuStatus.CONNECTING -> "Connecting to Shizuku daemon..."
-                                ShizukuStatus.NEEDS_PERMISSION -> "Shizuku permission required"
-                                ShizukuStatus.NOT_RUNNING -> "Shizuku service not running"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (status == ShizukuStatus.READY) Color(0xFF81C784) else Color(0xFFFFB74D)
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val density = LocalDensity.current
+            val areaW = with(density) { maxWidth.toPx() }
+            val areaH = with(density) { maxHeight.toPx() }
+            val gapPx = with(density) { 16.dp.toPx() }
+
+            // Geometry matching the uploaded reference layout:
+            // Right MAIN stage (~72% width, ~80% height, vertically centered)
+            val mainW = areaW * 0.72f
+            val mainH = areaH * 0.80f
+            val mainX = areaW * 0.25f
+            val mainY = (areaH - mainH) / 2f
+
+            // Left 2-slot angled rail (~19% width, vertically centered around screen center)
+            val sideW = areaW * 0.195f
+            val sideH = (mainH * 0.28f).coerceAtLeast(180f)
+            val sideX = areaW * 0.025f
+            val railTotalH = sideH * 2f + gapPx
+            val railTopY = (areaH - railTotalH) / 2f
+
+            val slotRects = mapOf(
+                StageSlot.MAIN to SlotRect(mainX, mainY, mainW, mainH),
+                StageSlot.SIDE_TOP to SlotRect(sideX, railTopY, sideW, sideH),
+                StageSlot.SIDE_BOTTOM to SlotRect(sideX, railTopY + sideH + gapPx, sideW, sideH)
+            )
+
+            // Draw frosted '+' placeholders for empty slots
+            StageSlot.entries.forEach { slot ->
+                if (windowInSlot(slot) == null) {
+                    val rect = slotRects.getValue(slot)
+                    EmptyStageSlotCard(
+                        rect = rect,
+                        isMain = slot == StageSlot.MAIN,
+                        enabled = status == ShizukuStatus.READY,
+                        onClick = { pickerTargetSlot = slot }
+                    )
+                }
+            }
+
+            // Render active windows keyed by window.id so TextureViews stay alive across swaps
+            windows.forEach { win ->
+                key(win.id) {
+                    StageWindowCard(
+                        window = win,
+                        targetRect = slotRects.getValue(win.slot),
+                        daemon = shizukuClient.daemon,
+                        onSwapToMain = { swapToMain(win) },
+                        onRemove = { windows.remove(win) },
+                        onReplace = { pickerTargetSlot = win.slot }
+                    )
+                }
+            }
+
+            // One-time dismissible hint over the rail edge (matches reference screenshot)
+            val hasSideWindow = windows.any { it.slot.isSide }
+            AnimatedVisibility(
+                visible = showSwipeHint && hasSideWindow,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .zIndex(20f)
+                    .offset {
+                        IntOffset(
+                            (mainX + with(density) { 12.dp.toPx() }).roundToInt(),
+                            (railTopY + sideH - with(density) { 20.dp.toPx() }).roundToInt()
                         )
                     }
-                    if (status != ShizukuStatus.READY) {
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xE03A3D45))
+                        .border(0.75.dp, Color(0x33FFFFFF), RoundedCornerShape(14.dp))
+                        .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Swipe left to delete app",
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    IconButton(
+                        onClick = { showSwipeHint = false },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Dismiss hint",
+                            tint = Color(0xFFD0D5E0),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+
+            // Compact Shizuku status banner (only visible until Shizuku is ready)
+            if (status != ShizukuStatus.READY) {
+                Surface(
+                    color = Color(0xE61F2430),
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 12.dp, start = 16.dp, end = 16.dp)
+                        .zIndex(30f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = when (status) {
+                                ShizukuStatus.CONNECTING -> "Connecting to Shizuku..."
+                                ShizukuStatus.NEEDS_PERMISSION -> "Grant Shizuku permission to start"
+                                ShizukuStatus.NOT_RUNNING -> "Shizuku is not running"
+                                ShizukuStatus.READY -> ""
+                            },
+                            color = Color(0xFFFFCC80),
+                            style = MaterialTheme.typography.bodySmall
+                        )
                         Button(onClick = { shizukuClient.requestPermission() }) {
                             Text(if (status == ShizukuStatus.NEEDS_PERMISSION) "Grant" else "Retry")
                         }
@@ -232,103 +289,10 @@ private fun MiniStageScreen(shizukuClient: ShizukuDaemonClient) {
                 }
             }
         }
-
-        // Main Workspace Canvas
-        BoxWithConstraints(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-        ) {
-            val density = LocalDensity.current
-            val areaW = with(density) { maxWidth.toPx() }
-            val areaH = with(density) { maxHeight.toPx() }
-
-            if (windows.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(
-                        text = "Tap Chrome, NagramX, or X below to open them in simultaneous VirtualDisplay mini-windows.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color(0xFF8A93A6),
-                        modifier = Modifier.padding(24.dp)
-                    )
-                }
-            }
-
-            // Render visible windows
-            windows.filterNot { it.isParked }.forEach { win ->
-                VirtualWindowHost(
-                    window = win,
-                    daemon = shizukuClient.daemon,
-                    isFocused = focusedId == win.id,
-                    onFocus = { focusWindow(win) },
-                    onPark = { win.isParked = true },
-                    onClose = { windows.remove(win) }
-                )
-            }
-
-            // Bottom Dock + Layout Preset Strip
-            Surface(
-                color = Color(0xEE171A21),
-                shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        DefaultShortcuts.forEach { shortcut ->
-                            val isOpen = windows.any { it.componentName == shortcut.componentName }
-                            FilterChip(
-                                selected = isOpen,
-                                onClick = { openShortcut(shortcut, areaW, areaH) },
-                                label = { Text(shortcut.label) },
-                                enabled = status == ShizukuStatus.READY
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = { showAppPicker = true },
-                            enabled = status == ShizukuStatus.READY
-                        ) {
-                            Text("+ App")
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(top = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        LayoutPreset.entries.forEach { preset ->
-                            TextButton(
-                                onClick = { applyLayout(preset, areaW, areaH) },
-                                enabled = windows.any { !it.isParked }
-                            ) {
-                                Text(preset.label)
-                            }
-                        }
-                        val parked = windows.filter { it.isParked }
-                        if (parked.isNotEmpty()) {
-                            Spacer(Modifier.width(8.dp))
-                            parked.forEach { p ->
-                                TextButton(onClick = { focusWindow(p) }) {
-                                    Text("Restore ${p.label}", color = Color(0xFF90CAF9))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
-    if (showAppPicker) {
+    // Compact App Picker when tapping '+' or Replace
+    pickerTargetSlot?.let { targetSlot ->
         val installed = remember {
             val pm = context.packageManager
             val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -337,35 +301,68 @@ private fun MiniStageScreen(shizukuClient: ShizukuDaemonClient) {
                     val ai = info.activityInfo ?: return@mapNotNull null
                     AppShortcut(
                         label = info.loadLabel(pm).toString(),
+                        packageName = ai.packageName,
                         componentName = "${ai.packageName}/${ai.name}"
                     )
                 }
                 .distinctBy { it.componentName }
                 .sortedBy { it.label.lowercase() }
         }
+
         AlertDialog(
-            onDismissRequest = { showAppPicker = false },
-            title = { Text("Open App in Mini Window") },
+            onDismissRequest = { pickerTargetSlot = null },
+            title = {
+                Text(
+                    when (targetSlot) {
+                        StageSlot.MAIN -> "Open in Main Window"
+                        StageSlot.SIDE_TOP -> "Add to Top Left Slot"
+                        StageSlot.SIDE_BOTTOM -> "Add to Bottom Left Slot"
+                    }
+                )
+            },
             text = {
-                LazyColumn(modifier = Modifier.fillMaxWidth()) {
-                    items(installed) { app ->
-                        Text(
-                            text = app.label,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    showAppPicker = false
-                                    openShortcut(app, 1080f, 1800f)
-                                }
-                                .padding(vertical = 10.dp)
-                        )
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // Quick-launch shortcuts pinned at top
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        DefaultShortcuts.forEach { shortcut ->
+                            FilterChip(
+                                selected = windows.any { it.componentName == shortcut.componentName },
+                                onClick = {
+                                    openAppInSlot(shortcut, targetSlot)
+                                    pickerTargetSlot = null
+                                },
+                                label = { Text(shortcut.label) }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(320.dp)
+                    ) {
+                        items(installed) { app ->
+                            Text(
+                                text = app.label,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        openAppInSlot(app, targetSlot)
+                                        pickerTargetSlot = null
+                                    }
+                                    .padding(vertical = 10.dp)
+                            )
+                        }
                     }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showAppPicker = false }) { Text("Close") }
+                TextButton(onClick = { pickerTargetSlot = null }) { Text("Close") }
             }
         )
     }

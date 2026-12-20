@@ -1,19 +1,32 @@
 package com.example.ministage.ui
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
+import android.graphics.drawable.Drawable
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,28 +34,39 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Minimize
-import androidx.compose.material.icons.filled.OpenInFull
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface as ComposeSurface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -50,27 +74,61 @@ import androidx.compose.ui.zIndex
 import com.example.ministage.daemon.IDisplayDaemon
 import kotlin.math.roundToInt
 
+data class SlotRect(
+    val x: Float,
+    val y: Float,
+    val width: Float,
+    val height: Float
+)
+
 /**
- * Floating mini-window frame hosting a TextureView backed by a VirtualDisplay.
+ * Renders one persistent VirtualDisplay window and animates seamlessly between
+ * the right MAIN stage (flat, interactive) and the left angled SIDE cards
+ * (3D tilt, tap-to-swap, swipe-left-to-remove).
  *
- * Performance rule (same optimization as OpalDesk):
- *   Dragging the title bar ONLY updates Compose offset (x, y).
- *   VirtualDisplay.resize() is only called when the user finishes resizing.
+ * Always wrapped in `key(window.id)` by the caller so the TextureView and Surface
+ * stay alive across swaps with zero black flash or app reload.
  */
 @SuppressLint("ClickableViewAccessibility")
 @Composable
-fun VirtualWindowHost(
+fun StageWindowCard(
     window: MiniWindowState,
+    targetRect: SlotRect,
     daemon: IDisplayDaemon?,
-    isFocused: Boolean,
-    onFocus: () -> Unit,
-    onPark: () -> Unit,
-    onClose: () -> Unit
+    onSwapToMain: () -> Unit,
+    onRemove: () -> Unit,
+    onReplace: () -> Unit
 ) {
+    val context = LocalContext.current
     val density = LocalDensity.current
-    val shape = RoundedCornerShape(16.dp)
+    val isMain = window.slot == StageSlot.MAIN
     val surfaceHolder = remember(window.id) { arrayOfNulls<Surface>(1) }
+    var showMainActions by remember(window.id) { mutableStateOf(false) }
+    var swipeOffsetX by remember(window.id) { mutableFloatStateOf(0f) }
 
+    // Smooth slot transition animations (Main <-> Side Rail)
+    val animSpec = tween<Float>(durationMillis = 280, easing = FastOutSlowInEasing)
+    val animX by animateFloatAsState(targetRect.x + swipeOffsetX, animSpec, label = "winX")
+    val animY by animateFloatAsState(targetRect.y, animSpec, label = "winY")
+    val animW by animateFloatAsState(targetRect.width, animSpec, label = "winW")
+    val animH by animateFloatAsState(targetRect.height, animSpec, label = "winH")
+    val animTilt by animateFloatAsState(if (isMain) 0f else 22f, animSpec, label = "winTilt")
+    val animCorner by animateFloatAsState(if (isMain) 26f else 18f, animSpec, label = "winCorner")
+    val animAlpha by animateFloatAsState(
+        targetValue = (1f + (swipeOffsetX / 260f)).coerceIn(0.25f, 1f),
+        animationSpec = tween(durationMillis = 60),
+        label = "winAlpha"
+    )
+
+    // Load small app icon badge for side cards
+    val appIconBitmap = remember(window.packageName) {
+        runCatching {
+            val d: Drawable = context.packageManager.getApplicationIcon(window.packageName)
+            drawableToBitmap(d, 72)
+        }.getOrNull()
+    }
+
+    // Release the backing VirtualDisplay only when this window is truly removed.
     DisposableEffect(window.id, daemon) {
         onDispose {
             if (window.displayId >= 0) {
@@ -82,220 +140,323 @@ fun VirtualWindowHost(
         }
     }
 
+    val shape = RoundedCornerShape(animCorner.dp)
+
     Box(
         modifier = Modifier
-            .offset { IntOffset(window.x.roundToInt(), window.y.roundToInt()) }
-            .zIndex(window.zIndex)
-            .width(with(density) { window.widthPx.toDp() })
-            .height(with(density) { window.heightPx.toDp() })
-            .shadow(if (isFocused) 18.dp else 8.dp, shape)
+            .offset { IntOffset(animX.roundToInt(), animY.roundToInt()) }
+            .zIndex(if (isMain) 10f else 2f)
+            .width(with(density) { animW.toDp() })
+            .height(with(density) { animH.toDp() })
+            .graphicsLayer {
+                rotationY = animTilt
+                cameraDistance = 14f * density.density
+                alpha = animAlpha
+            }
+            .shadow(if (isMain) 22.dp else 10.dp, shape)
             .clip(shape)
-            .background(Color(0xFF16181D))
+            .background(Color(0xFF14171E))
             .border(
-                width = if (isFocused) 1.5.dp else 1.dp,
-                color = if (isFocused) MaterialTheme.colorScheme.primary else Color(0xFF343A46),
+                width = if (isMain) 1.dp else 0.75.dp,
+                color = if (isMain) Color(0x44FFFFFF) else Color(0x33FFFFFF),
                 shape = shape
             )
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            // Draggable Title Bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(34.dp)
-                    .background(if (isFocused) Color(0xFF232834) else Color(0xFF1C2029))
-                    .pointerInput(window.id) {
-                        detectDragGestures(
-                            onDragStart = { onFocus() },
-                            onDrag = { change, dragAmount ->
-                                change.consume()
-                                window.x += dragAmount.x
-                                window.y = (window.y + dragAmount.y).coerceAtLeast(0f)
+        // Persistent TextureView bound to this window's VirtualDisplay
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                TextureView(ctx).apply {
+                    isOpaque = true
+                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                        override fun onSurfaceTextureAvailable(
+                            st: SurfaceTexture,
+                            width: Int,
+                            height: Int
+                        ) {
+                            st.setDefaultBufferSize(window.displayWidth, window.displayHeight)
+                            val surface = Surface(st)
+                            surfaceHolder[0] = surface
+                            val d = daemon ?: return
+                            if (window.displayId < 0) {
+                                val id = runCatching {
+                                    d.createVirtualDisplay(
+                                        "MiniStage-${window.label}",
+                                        window.displayWidth,
+                                        window.displayHeight,
+                                        window.displayDpi,
+                                        surface
+                                    )
+                                }.getOrDefault(-1)
+                                window.displayId = id
+                                if (id >= 0 && !window.launched) {
+                                    window.launched = true
+                                    runCatching { d.launchOnDisplay(id, window.componentName) }
+                                }
+                            } else {
+                                runCatching { d.setVirtualDisplaySurface(window.displayId, surface) }
                             }
-                        )
+                        }
+
+                        override fun onSurfaceTextureSizeChanged(
+                            st: SurfaceTexture,
+                            width: Int,
+                            height: Int
+                        ) {
+                            st.setDefaultBufferSize(window.displayWidth, window.displayHeight)
+                        }
+
+                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                            if (window.displayId >= 0) {
+                                runCatching { daemon?.setVirtualDisplaySurface(window.displayId, null) }
+                            }
+                            surfaceHolder[0]?.release()
+                            surfaceHolder[0] = null
+                            return true
+                        }
+
+                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                     }
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+
+                    setOnTouchListener { v, event ->
+                        // Only forward direct touches when this window is in the MAIN stage.
+                        if (window.slot != StageSlot.MAIN) return@setOnTouchListener false
+                        val d = daemon ?: return@setOnTouchListener false
+                        val id = window.displayId
+                        if (id < 0 || v.width <= 0 || v.height <= 0) {
+                            return@setOnTouchListener false
+                        }
+                        val scaleX = window.displayWidth.toFloat() / v.width.toFloat()
+                        val scaleY = window.displayHeight.toFloat() / v.height.toFloat()
+                        val mapped = MotionEvent.obtain(event)
+                        val matrix = Matrix().apply { setScale(scaleX, scaleY) }
+                        mapped.transform(matrix)
+                        val ok = runCatching { d.injectMotion(id, mapped) }.getOrDefault(false)
+                        mapped.recycle()
+                        ok
+                    }
+                }
+            }
+        )
+
+        // Loading state overlay until VirtualDisplay is ready
+        if (window.displayId < 0) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xDD14171E)),
+                contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = window.label,
-                    color = Color.White,
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
+                    text = if (daemon == null) "Waiting..." else "Loading...",
+                    color = Color(0xFFAAB3C5),
+                    style = MaterialTheme.typography.labelSmall
                 )
+            }
+        }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
+        if (isMain) {
+            // Minimal centered top pill handle (matching reference screenshot)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(28.dp)
+                    .clickable { showMainActions = !showMainActions },
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(42.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xAAFFFFFF))
+                )
+            }
+
+            // Expandable minimal action bar under the pill
+            AnimatedVisibility(
+                visible = showMainActions,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 28.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xE61F2430))
+                        .border(0.75.dp, Color(0x33FFFFFF), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     IconButton(
                         onClick = {
-                            onFocus()
                             val d = daemon ?: return@IconButton
                             val id = window.displayId
                             if (id >= 0) {
-                                val now = android.os.SystemClock.uptimeMillis()
+                                val now = SystemClock.uptimeMillis()
                                 runCatching {
                                     d.injectKey(id, KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0))
                                     d.injectKey(id, KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0))
                                 }
                             }
                         },
-                        modifier = Modifier.size(26.dp)
+                        modifier = Modifier.size(34.dp)
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Back",
-                            tint = Color(0xFFD0D5E0),
-                            modifier = Modifier.size(16.dp)
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
-                    Spacer(Modifier.width(2.dp))
-                    IconButton(onClick = onPark, modifier = Modifier.size(26.dp)) {
+                    IconButton(
+                        onClick = {
+                            showMainActions = false
+                            onReplace()
+                        },
+                        modifier = Modifier.size(34.dp)
+                    ) {
                         Icon(
-                            imageVector = Icons.Default.Minimize,
-                            contentDescription = "Park",
-                            tint = Color(0xFFD0D5E0),
-                            modifier = Modifier.size(16.dp)
+                            imageVector = Icons.Default.SwapHoriz,
+                            contentDescription = "Replace",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
-                    Spacer(Modifier.width(2.dp))
-                    IconButton(onClick = onClose, modifier = Modifier.size(26.dp)) {
+                    IconButton(
+                        onClick = {
+                            showMainActions = false
+                            onRemove()
+                        },
+                        modifier = Modifier.size(34.dp)
+                    ) {
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = "Close",
                             tint = Color(0xFFFF8A80),
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
             }
 
-            // VirtualDisplay Surface
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        TextureView(ctx).apply {
-                            isOpaque = true
-                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                override fun onSurfaceTextureAvailable(
-                                    st: SurfaceTexture,
-                                    width: Int,
-                                    height: Int
-                                ) {
-                                    st.setDefaultBufferSize(window.displayWidth, window.displayHeight)
-                                    val surface = Surface(st)
-                                    surfaceHolder[0] = surface
-                                    val d = daemon ?: return
-                                    if (window.displayId < 0) {
-                                        val id = runCatching {
-                                            d.createVirtualDisplay(
-                                                "MiniStage-${window.label}",
-                                                window.displayWidth,
-                                                window.displayHeight,
-                                                window.displayDpi,
-                                                surface
-                                            )
-                                        }.getOrDefault(-1)
-                                        window.displayId = id
-                                        if (id >= 0 && !window.launched) {
-                                            window.launched = true
-                                            runCatching { d.launchOnDisplay(id, window.componentName) }
-                                        }
-                                    } else {
-                                        runCatching { d.setVirtualDisplaySurface(window.displayId, surface) }
-                                    }
-                                }
-
-                                override fun onSurfaceTextureSizeChanged(
-                                    st: SurfaceTexture,
-                                    width: Int,
-                                    height: Int
-                                ) {
-                                    // Keep buffer locked to logical display size for crisp scaling.
-                                    st.setDefaultBufferSize(window.displayWidth, window.displayHeight)
-                                }
-
-                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                    if (window.displayId >= 0) {
-                                        runCatching { daemon?.setVirtualDisplaySurface(window.displayId, null) }
-                                    }
-                                    surfaceHolder[0]?.release()
-                                    surfaceHolder[0] = null
-                                    return true
-                                }
-
-                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
-                            }
-
-                            setOnTouchListener { v, event ->
-                                onFocus()
-                                val d = daemon ?: return@setOnTouchListener false
-                                val id = window.displayId
-                                if (id < 0 || v.width <= 0 || v.height <= 0) {
-                                    return@setOnTouchListener false
-                                }
-                                // Map view coordinates -> VirtualDisplay coordinates
-                                val scaleX = window.displayWidth.toFloat() / v.width.toFloat()
-                                val scaleY = window.displayHeight.toFloat() / v.height.toFloat()
-                                val mapped = MotionEvent.obtain(event)
-                                val matrix = android.graphics.Matrix().apply {
-                                    setScale(scaleX, scaleY)
-                                }
-                                mapped.transform(matrix)
-                                val ok = runCatching { d.injectMotion(id, mapped) }.getOrDefault(false)
-                                mapped.recycle()
-                                ok
-                            }
-                        }
-                    }
+            // Subtle bottom-right curved corner handle (matching reference screenshot)
+            Canvas(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(34.dp)
+                    .padding(3.dp)
+            ) {
+                drawArc(
+                    color = Color(0x99FFFFFF),
+                    startAngle = 0f,
+                    sweepAngle = 90f,
+                    useCenter = false,
+                    topLeft = Offset(0f, 0f),
+                    size = Size(size.width, size.height),
+                    style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round)
                 )
-
-                if (window.displayId < 0) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color(0xCC16181D)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = if (daemon == null) "Waiting for Shizuku daemon..." else "Starting display...",
-                            color = Color(0xFFB0B8C8),
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(12.dp)
-                        )
+            }
+        } else {
+            // Side card gesture overlay: Tap -> Swap with MAIN, Swipe Left -> Remove
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(window.id) {
+                        detectTapGestures(onTap = { onSwapToMain() })
                     }
-                }
-
-                // Corner resize handle (resizes Compose frame live; keeps VirtualDisplay resize optional)
-                ComposeSurface(
-                    color = Color(0x99232834),
-                    shape = RoundedCornerShape(topStart = 8.dp),
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .size(26.dp)
-                        .pointerInput(window.id) {
-                            detectDragGestures(
-                                onDragStart = { onFocus() },
-                                onDrag = { change, dragAmount ->
-                                    change.consume()
-                                    window.widthPx = (window.widthPx + dragAmount.x).coerceAtLeast(300f)
-                                    window.heightPx = (window.heightPx + dragAmount.y).coerceAtLeast(420f)
+                    .pointerInput(window.id) {
+                        detectHorizontalDragGestures(
+                            onDragEnd = {
+                                if (swipeOffsetX < -90f) {
+                                    swipeOffsetX = 0f
+                                    onRemove()
+                                } else {
+                                    swipeOffsetX = 0f
                                 }
-                            )
-                        }
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Default.OpenInFull,
-                            contentDescription = "Resize",
-                            tint = Color.White,
-                            modifier = Modifier.size(14.dp)
+                            },
+                            onDragCancel = { swipeOffsetX = 0f },
+                            onHorizontalDrag = { change, dragAmount ->
+                                change.consume()
+                                // Allow swiping left to delete/remove
+                                swipeOffsetX = (swipeOffsetX + dragAmount).coerceIn(-220f, 16f)
+                            }
                         )
                     }
-                }
+            )
+
+            // Small circular app-icon badge on the bottom-left edge of the side card
+            if (appIconBitmap != null) {
+                Image(
+                    bitmap = appIconBitmap.asImageBitmap(),
+                    contentDescription = window.label,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(6.dp)
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .border(1.dp, Color(0x99FFFFFF), CircleShape)
+                )
             }
         }
     }
+}
+
+/**
+ * Frosted glass '+' empty slot card matching the reference screenshot.
+ */
+@Composable
+fun EmptyStageSlotCard(
+    rect: SlotRect,
+    isMain: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val density = LocalDensity.current
+    val corner = if (isMain) 26.dp else 18.dp
+    val shape = RoundedCornerShape(corner)
+
+    Box(
+        modifier = Modifier
+            .offset { IntOffset(rect.x.roundToInt(), rect.y.roundToInt()) }
+            .zIndex(if (isMain) 1f else 1f)
+            .width(with(density) { rect.width.toDp() })
+            .height(with(density) { rect.height.toDp() })
+            .graphicsLayer {
+                rotationY = if (isMain) 0f else 22f
+                cameraDistance = 14f * density.density
+            }
+            .clip(shape)
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        Color(0x52FFFFFF),
+                        Color(0x2BFFFFFF),
+                        Color(0x1EFFFFFF)
+                    )
+                )
+            )
+            .border(1.dp, Color(0x40FFFFFF), shape)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = Icons.Default.Add,
+            contentDescription = "Add app",
+            tint = if (enabled) Color(0xF0FFFFFF) else Color(0x66FFFFFF),
+            modifier = Modifier.size(if (isMain) 44.dp else 30.dp)
+        )
+    }
+}
+
+private fun drawableToBitmap(drawable: Drawable, sizePx: Int): Bitmap {
+    val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+    val canvas = AndroidCanvas(bitmap)
+    drawable.setBounds(0, 0, canvas.width, canvas.height)
+    drawable.draw(canvas)
+    return bitmap
 }
